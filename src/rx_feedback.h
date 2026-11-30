@@ -1,0 +1,90 @@
+#ifndef RX_FEEDBACK_H_
+#define RX_FEEDBACK_H_
+
+/*
+ * The RTCP a receiver sends back: Generic NACK (RFC 4585 6.2.1), PLI (RFC 4585 6.3.1)
+ * and Receiver Reports (RFC 3550 6.4.2), with the state that decides when each goes.
+ *
+ * Pure functions over packets and time: every builder writes a plain RTCP packet into a
+ * caller buffer (the caller SRTCP-protects and sends it), and the caller passes the clock.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* ── NACK ─────────────────────────────────────────────────────────────────── */
+
+#define RX_NACK_HISTORY 1024 /* sequence numbers remembered as already requested */
+
+typedef struct {
+  uint8_t requested[RX_NACK_HISTORY / 8];
+  uint16_t tag[RX_NACK_HISTORY]; /* the seq a bit belongs to, so a stale bit never suppresses a new one */
+  uint32_t sent_total;           /* sequence numbers requested */
+} RxNack;
+
+void rx_nack_init(RxNack* n);
+
+/* Build one Generic NACK for the sequence numbers in `missing` that were not requested
+ * before, and remember them: each sequence number is requested once. Returns the packet
+ * length, or 0 when there is nothing new (nothing written). `cap` of 4 + 4 + 4 + 4*n is
+ * enough; a small buffer carries as many entries as fit. */
+size_t rx_nack_build(RxNack* n, uint32_t sender_ssrc, uint32_t media_ssrc, const uint16_t* missing,
+                     size_t count, uint8_t* out, size_t cap);
+
+/* ── PLI ──────────────────────────────────────────────────────────────────── */
+
+typedef struct {
+  uint32_t min_interval_ms;
+  uint64_t last_sent_ms;
+  int sent_once;
+  int wanted; /* a loss went unrepaired and no keyframe has arrived since */
+  uint32_t sent_total;
+} RxPli;
+
+void rx_pli_init(RxPli* p, uint32_t min_interval_ms);
+
+/* A gap that cannot be repaired (the reorder buffer declared it lost). */
+void rx_pli_on_unrepaired_gap(RxPli* p);
+
+/* A keyframe reached the decoder: the picture restarted, the request is moot. */
+void rx_pli_on_keyframe(RxPli* p);
+
+/* 1 when a PLI should go now (wanted and not sent within the interval); marks it sent. */
+int rx_pli_due(RxPli* p, uint64_t now_ms);
+
+/* PLI into `out` (>= 12 bytes). Returns 12. */
+size_t rx_pli_build(uint32_t sender_ssrc, uint32_t media_ssrc, uint8_t* out, size_t cap);
+
+/* ── Receiver reports ─────────────────────────────────────────────────────── */
+
+typedef struct {
+  uint32_t clock_hz;
+  int started;
+  uint16_t base_seq;
+  uint16_t max_seq;
+  uint32_t cycles; /* wraps of the 16-bit sequence number, shifted left 16 */
+  uint32_t received;
+  uint32_t expected_prior;
+  uint32_t received_prior;
+  uint32_t jitter; /* RFC 3550 A.8, in RTP clock units, scaled by 16 */
+  int have_transit;
+  int64_t last_transit;
+  uint32_t last_sr_mid; /* middle 32 bits of the latest Sender Report's NTP time; 0 = none */
+  uint64_t last_sr_ms;
+  uint64_t last_rr_ms;
+  int sent_rr;
+} RxStats;
+
+void rx_stats_init(RxStats* s, uint32_t clock_hz);
+void rx_stats_on_packet(RxStats* s, uint16_t seq, uint32_t rtp_ts, uint64_t arrival_ms);
+void rx_stats_on_sender_report(RxStats* s, uint32_t ntp_hi, uint32_t ntp_lo, uint64_t now_ms);
+
+/* 1 when a report is due: `interval_ms` since the last, and a packet has been received. */
+int rx_rr_due(const RxStats* s, uint64_t now_ms, uint32_t interval_ms);
+
+/* One Receiver Report with one report block (32 bytes) into `out`; marks it sent.
+ * Returns 32, or 0 when no packet has been received or `cap` is short. */
+size_t rx_rr_build(RxStats* s, uint32_t sender_ssrc, uint32_t media_ssrc, uint64_t now_ms, uint8_t* out,
+                   size_t cap);
+
+#endif  // RX_FEEDBACK_H_

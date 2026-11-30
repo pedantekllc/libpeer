@@ -19,6 +19,7 @@
 
 #include "config.h"
 #include "peer_connection.h"
+#include "rx_h265.h"
 
 typedef enum RtpPayloadType {
 
@@ -112,6 +113,10 @@ typedef void (*RtpOnPacket)(uint8_t* packet, size_t bytes, void* user_data);
 typedef void (*RtpOnAudioPacket)(uint8_t* payload, size_t bytes, uint32_t rtp_ts, uint16_t seq,
                                  void* user_data);
 
+/* A whole received video access unit: Annex-B bytes (4-byte start code before every NAL), the
+ * RTP timestamp, and whether it holds an IDR/IRAP picture. `annexb` is valid for the call. */
+typedef void (*RtpOnVideoAu)(const uint8_t* annexb, size_t len, uint32_t rtp_ts, int is_key, void* user_data);
+
 struct RtpDecoder {
   RtpPayloadType type;
   RtpOnPacket on_packet;
@@ -125,6 +130,17 @@ struct RtpDecoder {
    * rtp_decoder_deinit().                                                   */
   uint8_t* nalu_buf;   /* CONFIG_MAX_NALU_SIZE bytes */
   int      nalu_offset;
+  /* Whole-access-unit delivery (the receive path): when set, video reaches `on_video_au`
+   * once per access unit, for H.264 and H.265, and `on_packet` is not called. */
+  MediaCodec codec;
+  RtpOnVideoAu on_video_au;
+  void* au_user;
+  RxH265* h265;      /* CODEC_H265 depacketizer state */
+  uint8_t* au_buf;   /* CODEC_H264 access-unit collector (NALs appended until the marker) */
+  size_t au_len;
+  uint32_t au_ts;
+  int au_have;
+  int au_key;
 };
 
 struct RtpEncoder {
@@ -247,6 +263,14 @@ void rtp_decoder_init(RtpDecoder* rtp_decoder, MediaCodec codec, RtpOnPacket on_
 void rtp_decoder_deinit(RtpDecoder* rtp_decoder);
 
 int rtp_decoder_decode(RtpDecoder* rtp_decoder, const uint8_t* data, size_t size);
+
+/* Deliver whole access units to `cb` instead of NALs (H.264) / instead of `on_packet` (H.265).
+ * Call right after rtp_decoder_init. 0 on success. */
+int rtp_decoder_set_au_sink(RtpDecoder* rtp_decoder, RtpOnVideoAu cb, void* user_data);
+
+/* Drop the access unit in flight: a sequence gap was declared lost, so what is partly
+ * assembled can no longer be completed. */
+void rtp_decoder_reset(RtpDecoder* rtp_decoder);
 
 uint32_t rtp_get_ssrc(uint8_t* packet);
 

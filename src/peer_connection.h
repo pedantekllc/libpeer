@@ -142,6 +142,14 @@ typedef struct PeerConfiguration {
    * 0 = off. */
   uint8_t rtx;
 
+  /* Receive path (a viewer). When set, incoming video is reordered, lost packets are requested
+   * once (NACK) inside `rx_reorder_bound_ms`, a gap that cannot be repaired sends a PLI,
+   * receiver reports go out on the RTCP interval, and whole access units (Annex-B, H.264 or
+   * H.265) are delivered here instead of through onvideotrack. */
+  void (*onvideoau)(MediaCodec codec, const uint8_t* annexb, size_t size, uint32_t rtp_ts, int is_key,
+                    void* userdata);
+  uint32_t rx_reorder_bound_ms; /* 0: 150 ms */
+
 } PeerConfiguration;
 
 typedef struct PeerConnection PeerConnection;
