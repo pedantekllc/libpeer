@@ -119,6 +119,9 @@ struct Agent {
   PeerPathPolicy path_policy;
   Address excluded_relays[AGENT_MAX_CANDIDATES];
   int excluded_relays_num;
+  /* The nominated path became a relay (advertised later at its endpoint) and no allowed pair
+   * could take over: the connection has no usable path. */
+  int path_lost;
 
   /* Optional fixed port to bind the media UDP socket to (0 = ephemeral).
    * Copied from PeerConfiguration.media_port before agent_create. */

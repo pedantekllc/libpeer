@@ -78,9 +78,11 @@ int sdp_offer_rtx_pt(const SdpVideoOffer* offer, uint8_t apt, uint8_t* pt);
  * other offered media): `recvonly`, the offered PT of `codec` with its feedback, fmtp and RTX
  * pair (apt kept), and every offered header extension without its direction. The sender's
  * SSRC lines are not repeated. With `accept_datachannel` the offered application section is
- * accepted in place (same mid, in the bundle) instead of rejected. 0 on success, -1 when the offer has no video section offering
+ * accepted in place (same mid, in the bundle) instead of rejected; with `audio_rtpmap` (an rtpmap
+ * encoding such as "opus/48000/2", NULL for none) the offered audio section is accepted in place
+ * with that codec's payload type, else rejected. 0 on success, -1 when the offer has no video section offering
  * `codec`. */
 int sdp_append_recv_answer(char* sdp, const char* offer, SdpVideoCodec codec, uint32_t local_ssrc,
-                           int accept_datachannel);
+                           int accept_datachannel, const char* audio_rtpmap);
 
 #endif  // SDP_H_

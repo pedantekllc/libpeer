@@ -1513,6 +1513,16 @@ static uint64_t rx_now_ms(const PeerConnection* pc) {
   return pc->rx->clock_driven ? pc->rx->clock_ms : sb_mono_us() / 1000u;
 }
 
+/* The rtpmap encoding of a configured audio codec; NULL when none is configured. */
+static const char* rx_audio_rtpmap(MediaCodec c) {
+  switch (c) {
+    case CODEC_OPUS: return "opus/48000";
+    case CODEC_PCMA: return "PCMA/8000";
+    case CODEC_PCMU: return "PCMU/8000";
+    default: return NULL;
+  }
+}
+
 static SdpVideoCodec rx_sdp_codec(MediaCodec c) { return c == CODEC_H265 ? SDP_VIDEO_H265 : SDP_VIDEO_H264; }
 
 /* Protect and send one RTCP packet. 0 when it left (or reached the tap); -1 when the transport
@@ -2149,6 +2159,13 @@ int peer_connection_loop(PeerConnection* pc) {
    * Pi 3. State transitions are already logged by STATE_CHANGED. */
   LOGD("peer_connection_loop: state=%d", pc->state);
 
+  if ((pc->state == PEER_CONNECTION_CONNECTED || pc->state == PEER_CONNECTION_COMPLETED) && pc->agent.path_lost) {
+    pc->ice_failure = PEER_ICE_FAILURE_PATH_EXCLUDED;
+    LOGI("ICE failed: the connected path is excluded by the path policy");
+    STATE_CHANGED(pc, PEER_CONNECTION_FAILED);
+    return 0;
+  }
+
   switch (pc->state) {
     case PEER_CONNECTION_NEW:
       break;
@@ -2612,7 +2629,7 @@ static const char* peer_connection_create_sdp(PeerConnection* pc, SdpType sdp_ty
 
   if (sdp_type == SDP_TYPE_ANSWER && pc->rx) {
     if (sdp_append_recv_answer(pc->sdp, pc->rx->offer, rx_sdp_codec(pc->config.video_codec), RX_LOCAL_SSRC,
-                               pc->config.datachannel != 0) != 0)
+                               pc->config.datachannel != 0, rx_audio_rtpmap(pc->config.audio_codec)) != 0)
       return NULL;
   } else if (pc->video_dual) {
     sdp_append_h264_h265(pc->sdp, pc->config.rtx && pc->rtx_hist.slots ? 1 : 0,
@@ -2633,7 +2650,7 @@ static const char* peer_connection_create_sdp(PeerConnection* pc, SdpType sdp_ty
       sdp_append_h265(pc->sdp);
   }
 
-  switch (pc->config.audio_codec) {
+  switch (rx_answer ? CODEC_NONE : pc->config.audio_codec) {
     case CODEC_PCMA:
       sdp_append_pcma(pc->sdp);
       break;

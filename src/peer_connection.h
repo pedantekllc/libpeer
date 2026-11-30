@@ -267,6 +267,9 @@ typedef enum {
                                     * failed after the remote set was complete  */
   PEER_ICE_FAILURE_DTLS,           /* ICE selected a pair; the DTLS handshake
                                     * on it failed                               */
+  PEER_ICE_FAILURE_PATH_EXCLUDED,  /* the connected path was later advertised as a
+                                    * relay and the path policy excludes it; no
+                                    * allowed pair could take over               */
 } PeerIceFailure;
 
 typedef struct {

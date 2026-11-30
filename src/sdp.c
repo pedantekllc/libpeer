@@ -428,124 +428,149 @@ static int sdp_line_names_pt(const char* line, size_t len, size_t prefix, int pt
   return sdp_num(line + prefix, len - prefix, NULL) == pt;
 }
 
+#define SDP_MAX_SECTIONS 8
+
+typedef struct {
+  const char* start; /* the section's first line (its m= line) */
+  const char* end;   /* one past its last byte */
+  char kind;         /* 'v' video, 'a' audio, 'd' application, 'o' other */
+  char mid[64];
+  int accepted;
+  uint8_t pt;        /* the accepted payload type (video, audio) */
+} SdpSection;
+
+/* Split the offer's m-sections in order. */
+static int sdp_split_sections(const char* offer, SdpSection* sec) {
+  int n = 0;
+  SdpLines l = {offer};
+  const char* line;
+  size_t len;
+  while (sdp_next_line(&l, &line, &len)) {
+    if (sdp_has_prefix(line, len, "m=")) {
+      if (n > 0) sec[n - 1].end = line;
+      if (n == SDP_MAX_SECTIONS) return n;
+      sec[n].start = line;
+      sec[n].end = offer + strlen(offer);
+      sec[n].kind = sdp_has_prefix(line, len, "m=video ")         ? 'v'
+                    : sdp_has_prefix(line, len, "m=audio ")       ? 'a'
+                    : sdp_has_prefix(line, len, "m=application ") ? 'd'
+                                                                    : 'o';
+      sec[n].mid[0] = '\0';
+      sec[n].accepted = 0;
+      n++;
+    } else if (n > 0 && sdp_has_prefix(line, len, "a=mid:")) {
+      snprintf(sec[n - 1].mid, sizeof(sec[n - 1].mid), "%.*s", (int)(len - 6), line + 6);
+    }
+  }
+  return n;
+}
+
+/* The offered payload type of the audio codec named `name` (an rtpmap encoding, "opus/48000/2"). */
+static int sdp_section_pt_of(const SdpSection* s, const char* name, uint8_t* pt) {
+  char buf[SDP_ATTR_LENGTH];
+  SdpLines l = {s->start};
+  const char* line;
+  size_t len;
+  while (sdp_next_line(&l, &line, &len) && line < s->end) {
+    if (!sdp_has_prefix(line, len, "a=rtpmap:")) continue;
+    const char* e;
+    long long v = sdp_num(line + 9, len - 9, &e);
+    if (v < 0 || v > 127 || e >= line + len) continue;
+    snprintf(buf, sizeof(buf), "%.*s", (int)(line + len - e - 1), e + 1);
+    if (strncmp(buf, name, strlen(name)) == 0) {
+      *pt = (uint8_t)v;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 int sdp_append_recv_answer(char* sdp, const char* offer, SdpVideoCodec codec, uint32_t local_ssrc,
-                           int accept_datachannel) {
+                           int accept_datachannel, const char* audio_rtpmap) {
   SdpVideoOffer o;
   sdp_parse_video_offer(offer, &o);
   uint8_t media_pt, rtx_pt;
   if (!sdp_offer_media_pt(&o, codec, &media_pt)) return -1;
   const int has_rtx = sdp_offer_rtx_pt(&o, media_pt, &rtx_pt);
 
-  /* The accepted video section's mid is the answer's bundle; every other section is answered in
-   * place, in the offer's order, as rejected. */
-  char video_mid[64] = "", app_mid[64] = "";
-  int in_video = 0, seen_video = 0, in_app = 0, seen_app = 0, app_first = 0;
-  SdpLines l = {offer};
-  const char* line;
-  size_t len;
-  while (sdp_next_line(&l, &line, &len)) {
-    if (sdp_has_prefix(line, len, "m=")) {
-      in_video = sdp_has_prefix(line, len, "m=video ") && !seen_video;
-      if (in_video) seen_video = 1;
-      in_app = accept_datachannel && sdp_has_prefix(line, len, "m=application ") && !seen_app;
-      if (in_app) {
-        seen_app = 1;
-        app_first = !seen_video;
-      }
-    } else if (in_video && sdp_has_prefix(line, len, "a=mid:")) {
-      snprintf(video_mid, sizeof(video_mid), "%.*s", (int)(len - 6), line + 6);
-    } else if (in_app && sdp_has_prefix(line, len, "a=mid:")) {
-      snprintf(app_mid, sizeof(app_mid), "%.*s", (int)(len - 6), line + 6);
+  SdpSection sec[SDP_MAX_SECTIONS];
+  const int n = sdp_split_sections(offer, sec);
+  int video_i = -1, audio_i = -1, app_i = -1;
+  for (int i = 0; i < n; i++) {
+    if (sec[i].kind == 'v' && video_i < 0) {
+      video_i = i;
+      sec[i].accepted = 1;
+      sec[i].pt = media_pt;
+    } else if (sec[i].kind == 'a' && audio_i < 0 && audio_rtpmap && sdp_section_pt_of(&sec[i], audio_rtpmap, &sec[i].pt)) {
+      audio_i = i;
+      sec[i].accepted = 1;
+    } else if (sec[i].kind == 'd' && app_i < 0 && accept_datachannel) {
+      app_i = i;
+      sec[i].accepted = 1;
     }
   }
-  if (!seen_video) return -1;
-  /* The bundle lists the accepted sections' mids in the offer's order. */
-  {
-    const char* first = app_first ? app_mid : video_mid;
-    const char* second = app_first ? video_mid : app_mid;
-    if (first[0] && second[0])
-      sdp_append(sdp, "a=group:BUNDLE %s %s", first, second);
-    else if (first[0] || second[0])
-      sdp_append(sdp, "a=group:BUNDLE %s", first[0] ? first : second);
-  }
+  if (video_i < 0) return -1;
 
-  int in_section = 0, is_video = 0, is_app = 0, wrote_video = 0, answered_app = 0;
-  char rej_mid[64] = "";
-  int rejecting = 0;
-  seen_video = 0;
-  l.p = offer;
-  while (1) {
-    int more = sdp_next_line(&l, &line, &len);
-    const int is_m = more && sdp_has_prefix(line, len, "m=");
-    if (!more || is_m) { /* close the previous section */
-      if (is_video) {
-        sdp_append(sdp, "a=recvonly");
-        if (video_mid[0]) sdp_append(sdp, "a=mid:%s", video_mid);
-        sdp_append(sdp, "a=rtcp-mux");
-        sdp_append(sdp, "a=ssrc:%u cname:wall-viewer", (unsigned)local_ssrc);
-        wrote_video = 1;
-      } else if (rejecting && rej_mid[0]) {
-        sdp_append(sdp, "a=mid:%s", rej_mid);
-      }
-      in_section = 0;
-      is_video = 0;
-      is_app = 0;
-      rejecting = 0;
-      rej_mid[0] = '\0';
+  /* The bundle lists the accepted sections' mids in the offer's order. */
+  char group[SDP_ATTR_LENGTH] = "a=group:BUNDLE";
+  int any_mid = 0;
+  for (int i = 0; i < n; i++)
+    if (sec[i].accepted && sec[i].mid[0] && strlen(group) + strlen(sec[i].mid) + 2 < sizeof(group)) {
+      strcat(group, " ");
+      strcat(group, sec[i].mid);
+      any_mid = 1;
     }
-    if (!more) break;
-    if (is_m) {
-      in_section = 1;
-      if (sdp_has_prefix(line, len, "m=video ") && !seen_video) {
-        seen_video = 1;
-        is_video = 1;
-        if (has_rtx)
-          sdp_append(sdp, "m=video 9 UDP/TLS/RTP/SAVPF %d %d", media_pt, rtx_pt);
-        else
-          sdp_append(sdp, "m=video 9 UDP/TLS/RTP/SAVPF %d", media_pt);
-        sdp_append(sdp, "c=IN IP4 0.0.0.0");
-        continue;
-      }
-      if (accept_datachannel && !answered_app && sdp_has_prefix(line, len, "m=application ")) {
-        answered_app = 1;
-        is_app = 1;
-        sdp_append(sdp, "m=application 9 UDP/DTLS/SCTP webrtc-datachannel");
-        sdp_append(sdp, "c=IN IP4 0.0.0.0");
-        if (app_mid[0]) sdp_append(sdp, "a=mid:%s", app_mid);
-        sdp_append(sdp, "a=sctp-port:5000");
-        sdp_append(sdp, "a=max-message-size:262144");
-        continue;
-      }
-      /* m=<media> <port> <proto> <fmt>... -> port 0, first fmt only */
+  if (any_mid) sdp_append(sdp, "%s", group);
+
+  for (int i = 0; i < n; i++) {
+    SdpLines l = {sec[i].start};
+    const char* line;
+    size_t len;
+    if (!sec[i].accepted) { /* m=<media> <port> <proto> <fmt>... -> port 0, first fmt only */
       char media[16], proto[48], fmt[32];
       int port;
-      if (sscanf(line + 2, "%15s %d %47s %31s", media, &port, proto, fmt) == 4) {
-        sdp_append(sdp, "m=%s 0 %s %s", media, proto, fmt);
-        sdp_append(sdp, "c=IN IP4 0.0.0.0");
-        rejecting = 1;
-      }
+      if (!sdp_next_line(&l, &line, &len) || sscanf(line + 2, "%15s %d %47s %31s", media, &port, proto, fmt) != 4) continue;
+      sdp_append(sdp, "m=%s 0 %s %s", media, proto, fmt);
+      sdp_append(sdp, "c=IN IP4 0.0.0.0");
+      if (sec[i].mid[0]) sdp_append(sdp, "a=mid:%s", sec[i].mid);
       continue;
     }
-    if (!in_section || is_app) continue;
-    if (rejecting) {
-      if (sdp_has_prefix(line, len, "a=mid:")) snprintf(rej_mid, sizeof(rej_mid), "%.*s", (int)(len - 6), line + 6);
+    if (sec[i].kind == 'd') {
+      sdp_append(sdp, "m=application 9 UDP/DTLS/SCTP webrtc-datachannel");
+      sdp_append(sdp, "c=IN IP4 0.0.0.0");
+      if (sec[i].mid[0]) sdp_append(sdp, "a=mid:%s", sec[i].mid);
+      sdp_append(sdp, "a=sctp-port:5000");
+      sdp_append(sdp, "a=max-message-size:262144");
       continue;
     }
-    if (!is_video) continue;
-    if (sdp_has_prefix(line, len, "a=rtcp-fb:") && (sdp_line_names_pt(line, len, 10, media_pt) ||
-                                                    (has_rtx && sdp_line_names_pt(line, len, 10, rtx_pt)))) {
-      /* the receiver sends no transport-wide feedback unless it is negotiated below */
-      sdp_append(sdp, "%.*s", (int)len, line);
-    } else if (sdp_has_prefix(line, len, "a=rtpmap:") || sdp_has_prefix(line, len, "a=fmtp:")) {
-      size_t prefix = sdp_has_prefix(line, len, "a=rtpmap:") ? 9 : 7;
-      if (sdp_line_names_pt(line, len, prefix, media_pt) || (has_rtx && sdp_line_names_pt(line, len, prefix, rtx_pt)))
+    const int is_video = sec[i].kind == 'v';
+    const int keep_rtx = is_video && has_rtx;
+    const int pt = sec[i].pt;
+    if (keep_rtx)
+      sdp_append(sdp, "m=video 9 UDP/TLS/RTP/SAVPF %d %d", pt, rtx_pt);
+    else
+      sdp_append(sdp, "m=%s 9 UDP/TLS/RTP/SAVPF %d", is_video ? "video" : "audio", pt);
+    sdp_append(sdp, "c=IN IP4 0.0.0.0");
+    sdp_next_line(&l, &line, &len); /* the m= line */
+    while (sdp_next_line(&l, &line, &len) && line < sec[i].end) {
+      if (sdp_has_prefix(line, len, "a=rtcp-fb:") &&
+          (sdp_line_names_pt(line, len, 10, pt) || (keep_rtx && sdp_line_names_pt(line, len, 10, rtx_pt)))) {
         sdp_append(sdp, "%.*s", (int)len, line);
-    } else if (sdp_has_prefix(line, len, "a=extmap:")) {
-      const char* e;
-      long long id = sdp_num(line + 9, len - 9, &e);
-      const char* sp = memchr(line, ' ', len);
-      if (id >= 0 && sp) sdp_append(sdp, "a=extmap:%lld %.*s", id, (int)(line + len - sp - 1), sp + 1);
+      } else if (sdp_has_prefix(line, len, "a=rtpmap:") || sdp_has_prefix(line, len, "a=fmtp:")) {
+        size_t prefix = sdp_has_prefix(line, len, "a=rtpmap:") ? 9 : 7;
+        if (sdp_line_names_pt(line, len, prefix, pt) || (keep_rtx && sdp_line_names_pt(line, len, prefix, rtx_pt)))
+          sdp_append(sdp, "%.*s", (int)len, line);
+      } else if (is_video && sdp_has_prefix(line, len, "a=extmap:")) {
+        const char* e;
+        long long id = sdp_num(line + 9, len - 9, &e);
+        const char* sp = memchr(line, ' ', len);
+        if (id >= 0 && sp) sdp_append(sdp, "a=extmap:%lld %.*s", id, (int)(line + len - sp - 1), sp + 1);
+      }
     }
+    sdp_append(sdp, "a=recvonly");
+    if (sec[i].mid[0]) sdp_append(sdp, "a=mid:%s", sec[i].mid);
+    sdp_append(sdp, "a=rtcp-mux");
+    if (is_video) sdp_append(sdp, "a=ssrc:%u cname:wall-viewer", (unsigned)local_ssrc);
   }
-  return wrote_video ? 0 : -1;
+  return 0;
 }

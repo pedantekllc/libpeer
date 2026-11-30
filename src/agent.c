@@ -51,6 +51,22 @@ static int agent_is_excluded_relay(const Agent* agent, const Address* a) {
   return 0;
 }
 
+static int agent_pair_permitted(const Agent* agent, const IceCandidate* local, const IceCandidate* remote);
+
+/* A nominated or selected pair that is no longer permitted carries nothing more: another succeeded
+ * allowed pair takes over, or the connection has no path (path_lost) and fails with that reason. */
+static void agent_drop_excluded_nomination(Agent* agent) {
+  IceCandidatePair* np = agent->nominated_pair;
+  IceCandidatePair* sp = agent->selected_pair;
+  const int np_bad = np && !agent_pair_permitted(agent, np->local, np->remote);
+  const int sp_bad = sp && !agent_pair_permitted(agent, sp->local, sp->remote);
+  if (!np_bad && !sp_bad) return;
+  IceCandidatePair* best = agent_best_succeeded_pair(agent);
+  agent->nominated_pair = best;
+  agent->selected_pair = best;
+  agent->path_lost = best == NULL;
+}
+
 int agent_remote_candidate_permitted(Agent* agent, const IceCandidate* c) {
   if (agent_type_allowed(agent, c->type)) return 1;
   if (c->type == ICE_CANDIDATE_TYPE_RELAY && agent->excluded_relays_num < AGENT_MAX_CANDIDATES) {
@@ -59,6 +75,7 @@ int agent_remote_candidate_permitted(Agent* agent, const IceCandidate* c) {
     for (int i = 0; i < agent->candidate_pairs_num; i++)
       if (addr_equal(&agent->candidate_pairs[i].remote->addr, &c->addr))
         agent->candidate_pairs[i].state = ICE_CANDIDATE_STATE_FAILED;
+    agent_drop_excluded_nomination(agent);
   }
   return 0;
 }
@@ -523,6 +540,7 @@ void agent_get_local_description(Agent* agent, char* description, int length) {
 }
 
 int agent_send(Agent* agent, const uint8_t* buf, int len) {
+  if (agent->nominated_pair == NULL) return -1; /* no path: nothing is sent */
   return agent_socket_send(agent, &agent->nominated_pair->remote->addr, buf, len);
 }
 
@@ -991,6 +1009,7 @@ int agent_recv(Agent* agent, uint8_t* buf, int len) {
   } else {
     ret = agent_socket_recv(agent, &addr, buf, len);
   }
+  if (ret > 0 && agent_is_excluded_relay(agent, &addr)) return 0; /* a relay's traffic is dropped unread */
   if (ret > 0 && stun_probe(buf, len) == 0) {
     if ((size_t)ret > sizeof(stun_msg.buf)) {
       /* Oversized STUN datagram: a legitimate STUN message never approaches
