@@ -152,7 +152,7 @@ typedef struct PeerConfiguration {
    * the offered payload type, header extensions and RTX pair. */
   void (*onvideoau)(MediaCodec codec, const uint8_t* annexb, size_t size, uint32_t rtp_ts, int is_key,
                     int discontinuity, void* userdata);
-  uint32_t rx_reorder_bound_ms; /* residence bound of one packet; 0: 150 ms */
+  uint32_t rx_reorder_bound_ms; /* residence bound of one packet; required (> 0) with onvideoau, else creation fails */
 
   /* Which ICE paths this connection may use. PEER_PATH_ANY: every candidate type (the sender's
    * default). PEER_PATH_DIRECT: host and server-reflexive pairs, never a relay.

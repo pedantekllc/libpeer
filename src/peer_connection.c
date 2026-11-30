@@ -1477,7 +1477,6 @@ uint32_t peer_connection_pair_generation(PeerConnection* pc) {
  * Reorder -> depacketize -> access unit, with NACK, PLI and receiver reports. The
  * decisions live in rx_reorder.c / rx_feedback.c (pure); this glue owns the clock, the
  * decoder and the encrypted send. */
-#define RX_DEFAULT_BOUND_MS 150
 #define RX_NACK_MIN_AGE_MS 20
 #define RX_PLI_MIN_INTERVAL_MS 500
 #define RX_RR_INTERVAL_MS 1000
@@ -1756,11 +1755,11 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
                      pc->config.onvideotrack, pc->config.user_data);
     if (pc->config.onvideoau) {
       pc->rx = (RxPath*)calloc(1, sizeof(RxPath));
-      if (!pc->rx || !rtp_decoder_ok(&pc->vrtp_decoder)) {
+      if (!pc->rx || pc->config.rx_reorder_bound_ms == 0 || !rtp_decoder_ok(&pc->vrtp_decoder)) {
         peer_connection_destroy(pc);
         return NULL;
       }
-      rx_reorder_init(&pc->rx->reorder, pc->config.rx_reorder_bound_ms ? pc->config.rx_reorder_bound_ms : RX_DEFAULT_BOUND_MS);
+      rx_reorder_init(&pc->rx->reorder, pc->config.rx_reorder_bound_ms);
       rx_nack_init(&pc->rx->nack);
       rx_pli_init(&pc->rx->pli, RX_PLI_MIN_INTERVAL_MS);
       rx_stats_init(&pc->rx->stats, 90000);
