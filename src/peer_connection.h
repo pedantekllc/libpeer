@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "ice.h"
 #include "pacer.h"
 #include "pair_info.h"
 #include "rtx_stats.h"
@@ -142,6 +143,25 @@ typedef struct PeerConfiguration {
    * 0 = off. */
   uint8_t rtx;
 
+  /* Receive path (a viewer). When set, incoming video is reordered, lost packets are requested
+   * once (NACK) inside `rx_reorder_bound_ms`, data lost for good sends a PLI until a complete
+   * random-access unit arrives, receiver reports go out on the RTCP interval, and whole access
+   * units (Annex-B, H.264 or H.265) are delivered here instead of through onvideotrack.
+   * `discontinuity` is set on the first delivery after an access unit was dropped or a loss was
+   * declared. The answer is built from the offer's video section for `video_codec`: recvonly,
+   * the offered payload type, header extensions and RTX pair. */
+  void (*onvideoau)(MediaCodec codec, const uint8_t* annexb, size_t size, uint32_t rtp_ts, int is_key,
+                    int discontinuity, void* userdata);
+  uint32_t rx_reorder_bound_ms; /* residence bound of one packet; required (> 0) with onvideoau, else creation fails */
+
+  /* Which ICE paths this connection may use. PEER_PATH_ANY: every candidate type (the sender's
+   * default). PEER_PATH_DIRECT: host and server-reflexive pairs, never a relay.
+   * PEER_PATH_LAN_ONLY: host pairs only. A restricted connection gathers no relay (and, LAN
+   * only, no server-reflexive) candidate and drops the remote's; a peer-reflexive path, and any
+   * connectivity check, is accepted only from a source that is one of the remote's allowed
+   * candidates or shares the address of one, and never from a relay's address. */
+  PeerPathPolicy path_policy;
+
 } PeerConfiguration;
 
 typedef struct PeerConnection PeerConnection;
@@ -172,6 +192,21 @@ typedef void (*peer_backlog_fn)(void* ctx, uint64_t* bytes, uint64_t* oldest_wai
  * `tap` returns it to NEW, so it can be destroyed. */
 typedef void (*peer_tx_tap_fn)(void* ctx, const uint8_t* pkt, size_t len);
 void peer_connection_test_open_media(PeerConnection* pc, peer_tx_tap_fn tap, void* ctx);
+/* Test-only, receive path (a connection created with onvideoau): installs SRTP sessions with the
+ * given 30-byte master key||salt for inbound and outbound, marks the connection completed, and
+ * hands every protected RTCP packet the receiver sends to `tap` instead of the network.
+ * `outbound_cannot_protect` makes the outbound session fail every protect. 0 on success. */
+typedef void (*peer_rtcp_tap_fn)(void* ctx, const uint8_t* srtcp, size_t len);
+int peer_connection_test_open_receive(PeerConnection* pc, const uint8_t in_key[30], const uint8_t out_key[30],
+                                      int outbound_cannot_protect, peer_rtcp_tap_fn tap, void* ctx);
+/* Test-only: one packet as it arrives from the wire (SRTP or SRTCP), through the loop's media
+ * dispatch, with the clock at `now_ms`; then the receive path's timers run. */
+void peer_connection_test_receive(PeerConnection* pc, const uint8_t* wire, size_t len, uint64_t now_ms);
+/* Test-only, sender: installs an inbound SRTP session with the 30-byte master key||salt so
+ * peer_connection_test_receive can deliver SRTCP (receiver feedback) to a sending connection. */
+int peer_connection_test_open_srtcp_in(PeerConnection* pc, const uint8_t in_key[30]);
+/* Test-only: the receive path's timers (reorder release, NACK, PLI, receiver report) at `now_ms`. */
+void peer_connection_test_rx_tick(PeerConnection* pc, uint64_t now_ms);
 /* Test-only: the video packet and payload-octet totals the sender report carries. */
 void peer_connection_test_sr_totals(const PeerConnection* pc, uint32_t* packets, uint32_t* octets);
 
@@ -232,6 +267,9 @@ typedef enum {
                                     * failed after the remote set was complete  */
   PEER_ICE_FAILURE_DTLS,           /* ICE selected a pair; the DTLS handshake
                                     * on it failed                               */
+  PEER_ICE_FAILURE_PATH_EXCLUDED,  /* the connected path was later advertised as a
+                                    * relay and the path policy excludes it; no
+                                    * allowed pair could take over               */
 } PeerIceFailure;
 
 typedef struct {
@@ -524,6 +562,15 @@ char* peer_connection_lookup_sid_label(PeerConnection* pc, uint16_t sid);
  * @param[in] ice candidate
  */
 int peer_connection_add_ice_candidate(PeerConnection* pc, char* ice_candidate);
+
+/* Send a PLI for `ssrc` (SRTCP-protected). 0 when it was sent, -1 when the connection is not
+ * completed, protection failed, or the send failed. */
+int peer_connection_send_rtcp_pil(PeerConnection* pc, uint32_t ssrc);
+
+/* The video media SSRC of the remote description (the first SSRC of an ssrc-group:FID, else the
+ * first a=ssrc of the video section). 1 and *ssrc when a remote description named one; 0 when
+ * none has (*ssrc untouched). */
+int peer_connection_remote_video_ssrc(PeerConnection* pc, uint32_t* ssrc);
 
 #ifdef __cplusplus
 }

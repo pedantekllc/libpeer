@@ -82,12 +82,12 @@ rtcp_walk_result rtcp_walk(const uint8_t* buf, size_t len, const rtcp_walk_ops* 
           ops->keyframe_request(ctx);
         break;
       case RTCP_PT_SR:
-        /* Sender info is 20 bytes after the ssrc; nothing is read from it, but a
-         * packet too short for it is not an SR. */
+        /* Sender info is 20 bytes after the ssrc; a packet too short for it is not an SR. */
         if (total < 28u) {
           res.status = RTCP_WALK_SHORT_BODY;
           return res;
         }
+        if (ops && ops->sender_report) ops->sender_report(ctx, be32(p + 4), be32(p + 8), be32(p + 12));
         break;
       default:
         /* SDES, BYE, APP, XR and unknown types are framed and skipped. */

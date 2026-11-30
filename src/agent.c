@@ -28,8 +28,81 @@
 // genuinely relay-only peer still connects promptly.
 #define AGENT_PAIR_SETTLE_MS 150
 
+/* 1 when the policy lets a candidate of `type` be used as it is. A peer-reflexive candidate is
+ * judged by where it came from (agent_source_allowed), not by its type. */
+static int agent_type_allowed(const Agent* agent, IceCandidateType type) {
+  switch (agent->path_policy) {
+    case PEER_PATH_ANY:
+      return 1;
+    case PEER_PATH_DIRECT:
+      return type == ICE_CANDIDATE_TYPE_HOST || type == ICE_CANDIDATE_TYPE_SRFLX;
+    case PEER_PATH_LAN_ONLY:
+      return type == ICE_CANDIDATE_TYPE_HOST;
+  }
+  return 0;
+}
+
+/* Keep the candidate in the table, or, when the policy drops it, remember a relay's address so
+ * its traffic is refused by provenance. */
+/* 1 when `a` is the address of a relay the remote advertised and the policy dropped. */
+static int agent_is_excluded_relay(const Agent* agent, const Address* a) {
+  for (int i = 0; i < agent->excluded_relays_num; i++)
+    if (addr_equal(&agent->excluded_relays[i], a)) return 1;
+  return 0;
+}
+
+static int agent_pair_permitted(const Agent* agent, const IceCandidate* local, const IceCandidate* remote);
+
+/* A nominated or selected pair that is no longer permitted carries nothing more: another succeeded
+ * allowed pair takes over, or the connection has no path (path_lost) and fails with that reason. */
+static void agent_drop_excluded_nomination(Agent* agent) {
+  IceCandidatePair* np = agent->nominated_pair;
+  IceCandidatePair* sp = agent->selected_pair;
+  const int np_bad = np && !agent_pair_permitted(agent, np->local, np->remote);
+  const int sp_bad = sp && !agent_pair_permitted(agent, sp->local, sp->remote);
+  if (!np_bad && !sp_bad) return;
+  IceCandidatePair* best = agent_best_succeeded_pair(agent);
+  agent->nominated_pair = best;
+  agent->selected_pair = best;
+  agent->path_lost = best == NULL;
+}
+
+int agent_remote_candidate_permitted(Agent* agent, const IceCandidate* c) {
+  if (agent_type_allowed(agent, c->type)) return 1;
+  if (c->type == ICE_CANDIDATE_TYPE_RELAY && agent->excluded_relays_num < AGENT_MAX_CANDIDATES) {
+    agent->excluded_relays[agent->excluded_relays_num++] = c->addr;
+    /* The endpoint is a relay's, whatever it was first taken for: pairs already made to it die. */
+    for (int i = 0; i < agent->candidate_pairs_num; i++)
+      if (addr_equal(&agent->candidate_pairs[i].remote->addr, &c->addr))
+        agent->candidate_pairs[i].state = ICE_CANDIDATE_STATE_FAILED;
+    agent_drop_excluded_nomination(agent);
+  }
+  return 0;
+}
+
+/* A restricted policy never learns a peer-reflexive candidate: its origin cannot be shown to be
+ * a non-relay path, because a relay forwards from addresses nobody advertised. Traffic is used
+ * only from the exact address of an allowed candidate the remote advertised. */
+static int agent_source_allowed(const Agent* agent, const Address* from) {
+  if (agent->path_policy == PEER_PATH_ANY) return 1;
+  if (agent_is_excluded_relay(agent, from)) return 0;
+  for (int i = 0; i < agent->remote_candidates_count; i++) {
+    const IceCandidate* c = &agent->remote_candidates[i];
+    if (c->type != ICE_CANDIDATE_TYPE_PRFLX && agent_type_allowed(agent, c->type) && addr_equal(&c->addr, from))
+      return 1;
+  }
+  return 0;
+}
+
+/* A pair is usable only when both its candidates are of an allowed type. */
+static int agent_pair_permitted(const Agent* agent, const IceCandidate* local, const IceCandidate* remote) {
+  return agent_type_allowed(agent, local->type) && agent_type_allowed(agent, remote->type) &&
+         !agent_is_excluded_relay(agent, &remote->addr);
+}
+
 void agent_clear_candidates(Agent* agent) {
   int i;
+  agent->excluded_relays_num = 0;
   agent->local_candidates_count = 0;
   agent->remote_candidates_count = 0;
   agent->candidate_pairs_num = 0;
@@ -235,6 +308,7 @@ void agent_gather_host_candidates(Agent* agent) { agent_create_host_addr(agent);
 static int gather_time_reached(uint32_t now, uint32_t at) { return (int32_t)(now - at) >= 0; }
 
 static int agent_add_local_candidate(Agent* agent, IceCandidateType type, const Address* addr) {
+  if (!agent_type_allowed(agent, type)) return -1;
   if (agent->local_candidates_count >= AGENT_MAX_CANDIDATES) {
     LOGW("gather: local candidate table full");
     return -1;
@@ -301,6 +375,10 @@ int agent_gather_begin(Agent* agent, const char* urls, const char* username, con
   const int is_turn = strncmp(urls, "turn:", 5) == 0;
   if (!is_turn && strncmp(urls, "stun:", 5) != 0) {
     LOGE("Unknown ICE server scheme: %s", urls);
+    return 0;
+  }
+  if (!agent_type_allowed(agent, is_turn ? ICE_CANDIDATE_TYPE_RELAY : ICE_CANDIDATE_TYPE_SRFLX)) {
+    LOGD("ICE server %s skipped by the path policy", urls);
     return 0;
   }
   if (is_turn && (!username || !username[0] || !credential || !credential[0])) {
@@ -462,6 +540,7 @@ void agent_get_local_description(Agent* agent, char* description, int length) {
 }
 
 int agent_send(Agent* agent, const uint8_t* buf, int len) {
+  if (agent->nominated_pair == NULL) return -1; /* no path: nothing is sent */
   return agent_socket_send(agent, &agent->nominated_pair->remote->addr, buf, len);
 }
 
@@ -616,7 +695,8 @@ void agent_pair_remote_candidate(Agent* agent, IceCandidate* remote) {
     if (agent->local_candidates[i].addr.family != remote->addr.family) {
       continue;
     }
-    if (agent_pair_exists(agent, &agent->local_candidates[i], remote)) {
+    if (agent_pair_exists(agent, &agent->local_candidates[i], remote) ||
+        !agent_pair_permitted(agent, &agent->local_candidates[i], remote)) {
       continue;
     }
     if (agent->candidate_pairs_num >= AGENT_MAX_CANDIDATE_PAIRS) {
@@ -638,7 +718,9 @@ void agent_pair_remote_candidate(Agent* agent, IceCandidate* remote) {
 void agent_pair_local_candidate(Agent* agent, IceCandidate* local) {
   for (int j = 0; j < agent->remote_candidates_count; j++) {
     IceCandidate* remote = &agent->remote_candidates[j];
-    if (local->addr.family != remote->addr.family || agent_pair_exists(agent, local, remote)) continue;
+    if (local->addr.family != remote->addr.family || agent_pair_exists(agent, local, remote) ||
+        !agent_pair_permitted(agent, local, remote))
+      continue;
     if (agent->candidate_pairs_num >= AGENT_MAX_CANDIDATE_PAIRS) {
       LOGW("Cannot pair local candidate: candidate pair table full");
       return;
@@ -731,6 +813,8 @@ void agent_poll_mdns_candidates(Agent* agent) {
       continue;  /* duplicate of an already-known candidate */
     }
 
+    if (!agent_remote_candidate_permitted(agent, &p->candidate)) continue; /* a .local relay is a relay */
+
     IceCandidate* rc = &agent->remote_candidates[agent->remote_candidates_count++];
     *rc = p->candidate;
     agent_pair_remote_candidate(agent, rc);
@@ -743,6 +827,12 @@ void agent_poll_mdns_candidates(Agent* agent) {
 int agent_add_prflx_candidate(Agent* agent, Address* addr) {
   int i;
   char addr_string[ADDRSTRLEN];
+
+  if (!agent_source_allowed(agent, addr)) {
+    addr_to_string(addr, addr_string, sizeof(addr_string));
+    LOGI("Refused peer-reflexive candidate %s:%d: not an allowed path", addr_string, addr->port);
+    return -1;
+  }
 
   // Already known (host/srflx/relay/prflx)? Nothing to learn.
   for (i = 0; i < agent->remote_candidates_count; i++) {
@@ -798,6 +888,7 @@ void agent_process_stun_request(Agent* agent, StunMessage* stun_msg, Address* ad
   switch (stun_msg->stunmethod) {
     case STUN_METHOD_BINDING:
       if (stun_msg_is_valid(stun_msg->buf, stun_msg->size, agent->local_upwd) == 0) {
+        if (!agent_source_allowed(agent, addr)) break; /* a path the policy excludes: no response */
         header = (StunHeader*)stun_msg->buf;
         memcpy(agent->transaction_id, header->transaction_id, sizeof(header->transaction_id));
         agent_create_binding_response(agent, &msg, addr);
@@ -882,7 +973,7 @@ void agent_process_stun_response(Agent* agent, StunMessage* stun_msg, Address* f
         }
         for (i = 0; i < agent->candidate_pairs_num; i++) {
           IceCandidatePair* pair = &agent->candidate_pairs[i];
-          if (!addr_equal(&pair->remote->addr, from_addr)) {
+          if (!addr_equal(&pair->remote->addr, from_addr) || !agent_pair_permitted(agent, pair->local, pair->remote)) {
             continue;
           }
           matched++;
@@ -918,6 +1009,7 @@ int agent_recv(Agent* agent, uint8_t* buf, int len) {
   } else {
     ret = agent_socket_recv(agent, &addr, buf, len);
   }
+  if (ret > 0 && agent_is_excluded_relay(agent, &addr)) return 0; /* a relay's traffic is dropped unread */
   if (ret > 0 && stun_probe(buf, len) == 0) {
     if ((size_t)ret > sizeof(stun_msg.buf)) {
       /* Oversized STUN datagram: a legitimate STUN message never approaches
@@ -988,14 +1080,16 @@ void agent_set_remote_description(Agent* agent, char* description) {
       if (parsed == 1) {
         /* .local candidate: park it for async mDNS resolution (it is promoted
          * into the table + paired by agent_poll_mdns_candidates on resolve). */
-        agent_queue_mdns_candidate(agent, &agent->remote_candidates[agent->remote_candidates_count], mdns_hostname);
+        if (agent_remote_candidate_permitted(agent, &agent->remote_candidates[agent->remote_candidates_count]))
+          agent_queue_mdns_candidate(agent, &agent->remote_candidates[agent->remote_candidates_count], mdns_hostname);
       } else if (parsed == 0) {
         for (i = 0; i < agent->remote_candidates_count; i++) {
           if (strcmp(agent->remote_candidates[i].foundation, agent->remote_candidates[agent->remote_candidates_count].foundation) == 0) {
             break;
           }
         }
-        if (i == agent->remote_candidates_count) {
+        if (i == agent->remote_candidates_count &&
+            agent_remote_candidate_permitted(agent, &agent->remote_candidates[agent->remote_candidates_count])) {
           agent->remote_candidates_count++;
         }
       }
@@ -1026,6 +1120,7 @@ void agent_update_candidate_pairs(Agent* agent) {
     for (j = 0; j < agent->remote_candidates_count; j++) {
       if (agent->local_candidates[i].addr.family == agent->remote_candidates[j].addr.family &&
           !agent_pair_exists(agent, &agent->local_candidates[i], &agent->remote_candidates[j]) &&
+          agent_pair_permitted(agent, &agent->local_candidates[i], &agent->remote_candidates[j]) &&
           agent->candidate_pairs_num < AGENT_MAX_CANDIDATE_PAIRS) {
         agent->candidate_pairs[agent->candidate_pairs_num].local = &agent->local_candidates[i];
         agent->candidate_pairs[agent->candidate_pairs_num].remote = &agent->remote_candidates[j];
@@ -1068,6 +1163,7 @@ IceCandidatePair* agent_best_succeeded_pair(Agent* agent) {
   IceCandidatePair* best = NULL;
   for (int i = 0; i < agent->candidate_pairs_num; i++) {
     if (agent->candidate_pairs[i].state == ICE_CANDIDATE_STATE_SUCCEEDED &&
+        agent_pair_permitted(agent, agent->candidate_pairs[i].local, agent->candidate_pairs[i].remote) &&
         (best == NULL || agent->candidate_pairs[i].priority > best->priority)) {
       best = &agent->candidate_pairs[i];
     }
@@ -1162,6 +1258,8 @@ int agent_select_candidate_pair(Agent* agent, uint32_t now_ms) {
   // pass (below) so a higher-priority pair still has a chance to start and be
   // preferred over a relay that answered first.
   for (i = 0; i < agent->candidate_pairs_num; i++) {
+    if (!agent_pair_permitted(agent, agent->candidate_pairs[i].local, agent->candidate_pairs[i].remote))
+      agent->candidate_pairs[i].state = ICE_CANDIDATE_STATE_FAILED;
     if (agent->candidate_pairs[i].state == ICE_CANDIDATE_STATE_SUCCEEDED) {
       succeeded_count++;
     } else if (agent->candidate_pairs[i].state == ICE_CANDIDATE_STATE_INPROGRESS) {

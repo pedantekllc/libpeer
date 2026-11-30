@@ -29,6 +29,14 @@ typedef enum IceCandidateType {
 
 } IceCandidateType;
 
+/* Which ICE paths a connection may use. PEER_PATH_ANY: every candidate type. PEER_PATH_DIRECT:
+ * host and server-reflexive, never a relay. PEER_PATH_LAN_ONLY: host only. */
+typedef enum {
+  PEER_PATH_ANY = 0,
+  PEER_PATH_DIRECT,
+  PEER_PATH_LAN_ONLY,
+} PeerPathPolicy;
+
 typedef struct IceCandidate IceCandidate;
 
 struct IceCandidate {

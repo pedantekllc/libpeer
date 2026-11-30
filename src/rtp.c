@@ -677,6 +677,23 @@ int rtp_encoder_encode(RtpEncoder* rtp_encoder, const uint8_t* buf, size_t size,
   return rtp_encoder->encode_func(rtp_encoder, (uint8_t*)buf, size);
 }
 
+/* One complete Annex-B NAL (start code included) from the H.264 depacketizer: handed on as is,
+ * or, with an access-unit sink, collected until the marker packet. */
+static void rtp_h264_emit(RtpDecoder* d, uint8_t* nal, size_t len) {
+  if (!d->on_video_au) {
+    if (d->on_packet != NULL) d->on_packet(nal, len, d->user_data);
+    return;
+  }
+  if (!d->au_buf) return;
+  if (d->au_len + len > CONFIG_MAX_NALU_SIZE) {
+    d->au_damaged = 1;
+    return;
+  }
+  memcpy(d->au_buf + d->au_len, nal, len);
+  d->au_len += len;
+  if (len > 4 && (nal[4] & 0x1f) == 5) d->au_key = 1;
+}
+
 static int rtp_decode_h264(RtpDecoder* rtp_decoder, uint8_t* buf, size_t size) {
   static const uint32_t nalu_start_4bytecode = 0x01000000;
   /* Use per-decoder reassembly state (nalu_buf / nalu_offset) instead of
@@ -698,15 +715,17 @@ static int rtp_decode_h264(RtpDecoder* rtp_decoder, uint8_t* buf, size_t size) {
   int payload_size = size - sizeof(RtpHeader);
   if (nalu_type > 0 && nalu_type < 24) {
     // NALU type 1-23 are single NALUs
+    if (rtp_decoder->fu_open) rtp_decoder->au_damaged = 1; /* the open fragmented NAL never ended */
+    rtp_decoder->fu_open = 0;
     memcpy(nalu_buf, &nalu_start_4bytecode, sizeof(nalu_start_4bytecode));
     *offset = sizeof(nalu_start_4bytecode);
     memcpy(nalu_buf + *offset, rtp_packet->payload, payload_size);
     *offset += payload_size;
-    if (rtp_decoder->on_packet != NULL) {
-      rtp_decoder->on_packet(nalu_buf, *offset, rtp_decoder->user_data);
-    }
+    rtp_h264_emit(rtp_decoder, nalu_buf, (size_t)*offset);
     return (int)size;
   } else if (nalu_type == STAP_A) {
+    if (rtp_decoder->fu_open) rtp_decoder->au_damaged = 1;
+    rtp_decoder->fu_open = 0;
     /* STAP-A (RFC 6184 §5.7.1): [STAP-A hdr(1)][ (NALsize:2 BE)(NAL) ]* — emit
      * each aggregated NAL as its own Annex-B unit. ffmpeg/mediamtx bundle SPS+PPS
      * into a STAP-A; without this they fall into the FU-A branch, get mangled,
@@ -718,18 +737,22 @@ static int rtp_decode_h264(RtpDecoder* rtp_decoder, uint8_t* buf, size_t size) {
     while (srem >= 2) {
       int nsz = (sp[0] << 8) | sp[1];
       sp += 2; srem -= 2;
-      if (nsz <= 0 || nsz > srem) break;
-      if ((int)sizeof(nalu_start_4bytecode) + nsz <= CONFIG_MAX_NALU_SIZE) {
+      if (nsz <= 0 || nsz > srem) {
+        rtp_decoder->au_damaged = 1;
+        break;
+      }
+      if ((int)sizeof(nalu_start_4bytecode) + nsz > CONFIG_MAX_NALU_SIZE) {
+        rtp_decoder->au_damaged = 1;
+      } else {
         memcpy(nalu_buf, &nalu_start_4bytecode, sizeof(nalu_start_4bytecode));
         int o = (int)sizeof(nalu_start_4bytecode);
         memcpy(nalu_buf + o, sp, nsz);
         o += nsz;
-        if (rtp_decoder->on_packet != NULL) {
-          rtp_decoder->on_packet(nalu_buf, o, rtp_decoder->user_data);
-        }
+        rtp_h264_emit(rtp_decoder, nalu_buf, (size_t)o);
       }
       sp += nsz; srem -= nsz;
     }
+    if (srem != 0) rtp_decoder->au_damaged = 1; /* trailing bytes that are not a whole unit */
     *offset = 0;  /* aggregated NALs are complete; keep FU-A reassembly clean */
   } else if (nalu_type == FU_A) {
     if (payload_size < (int)(sizeof(NaluHeader) + sizeof(FuHeader))) {
@@ -737,6 +760,7 @@ static int rtp_decode_h264(RtpDecoder* rtp_decoder, uint8_t* buf, size_t size) {
       // never a legitimate FU-A packet. Without this guard the subtraction
       // below goes negative and the resulting (size_t)-cast length in the
       // memcpy below wraps to a huge value.
+      rtp_decoder->au_damaged = 1;
       return 0;
     }
     NaluHeader* fu_indicator = (NaluHeader*)rtp_packet->payload;
@@ -746,6 +770,8 @@ static int rtp_decode_h264(RtpDecoder* rtp_decoder, uint8_t* buf, size_t size) {
                                       fu_header->type;
     payload_size -= sizeof(NaluHeader) + sizeof(FuHeader);
     if (fu_header->s) {
+      if (rtp_decoder->fu_open) rtp_decoder->au_damaged = 1; /* a start while one is open */
+      rtp_decoder->fu_open = 0;
       if ((int)sizeof(nalu_start_4bytecode) + 1 + payload_size <= CONFIG_MAX_NALU_SIZE) {
         // Mirror the continuation branch's CONFIG_MAX_NALU_SIZE bound: a
         // start fragment writes 4 (start code) + 1 (reconstructed NAL
@@ -757,22 +783,27 @@ static int rtp_decode_h264(RtpDecoder* rtp_decoder, uint8_t* buf, size_t size) {
         *offset += 1;
         memcpy(nalu_buf + *offset, rtp_packet->payload + 2, payload_size);
         *offset += payload_size;
+        rtp_decoder->fu_open = !fu_header->e;
+        if (fu_header->e) {
+          rtp_h264_emit(rtp_decoder, nalu_buf, (size_t)*offset);
+          *offset = 0;
+        }
       } else {
         LOGW("rtp h264: FU-A start fragment exceeds CONFIG_MAX_NALU_SIZE (%d B); dropping (%d B)",
              CONFIG_MAX_NALU_SIZE, (int)payload_size);
         *offset = 0;
+        rtp_decoder->au_damaged = 1;
       }
-    } else if (*offset > 0 && *offset + payload_size <= CONFIG_MAX_NALU_SIZE) {
+    } else if (rtp_decoder->fu_open && *offset + payload_size <= CONFIG_MAX_NALU_SIZE) {
       memcpy(nalu_buf + *offset, rtp_packet->payload + 2, payload_size);
       *offset += payload_size;
       if (fu_header->e) {
         // end of fragmented NALU
-        if (rtp_decoder->on_packet != NULL) {
-          rtp_decoder->on_packet(nalu_buf, *offset, rtp_decoder->user_data);
-        }
+        rtp_h264_emit(rtp_decoder, nalu_buf, (size_t)*offset);
         *offset = 0;  // reset for next NALU
+        rtp_decoder->fu_open = 0;
       }
-    } else if (*offset > 0) {
+    } else if (rtp_decoder->fu_open) {
       // Appending would overrun nalu_buf: this fragmented NALU is larger than
       // CONFIG_MAX_NALU_SIZE. Drop the WHOLE NALU (never emit a truncated one —
       // the decoder rejects it anyway) and resync on the next start fragment.
@@ -780,15 +811,42 @@ static int rtp_decode_h264(RtpDecoder* rtp_decoder, uint8_t* buf, size_t size) {
       LOGW("rtp h264: fragmented NALU exceeds CONFIG_MAX_NALU_SIZE (%d B); dropping (had %d B + %d)",
            CONFIG_MAX_NALU_SIZE, *offset, (int)payload_size);
       *offset = 0;
+      rtp_decoder->fu_open = 0;
+      rtp_decoder->au_damaged = 1;
+    } else {
+      rtp_decoder->au_damaged = 1; /* a continuation whose start never arrived */
     }
   }
   return 0;
 }
 
+/* H.265 (RFC 7798): assembled by the pure depacketizer in rx_h265.c, one access unit at a time. */
+static int rtp_decode_h265(RtpDecoder* rtp_decoder, uint8_t* buf, size_t size) {
+  if (!rtp_decoder->h265) return -1;
+  RxH265Au au;
+  int r = rx_h265_push(rtp_decoder->h265, buf, size, &au);
+  if (r < 0) return -1;
+  if (rtp_decoder->h265->dropped_aus != rtp_decoder->h265_dropped_seen) {
+    rtp_decoder->dropped_aus += rtp_decoder->h265->dropped_aus - rtp_decoder->h265_dropped_seen;
+    rtp_decoder->h265_dropped_seen = rtp_decoder->h265->dropped_aus;
+    rtp_decoder->pending_disc = 1;
+  }
+  if (r == 1) {
+    if (rtp_decoder->on_video_au) {
+      int disc = rtp_decoder->pending_disc;
+      rtp_decoder->pending_disc = 0;
+      rtp_decoder->on_video_au(au.data, au.len, au.rtp_ts, au.is_key, disc, rtp_decoder->au_user);
+    } else if (rtp_decoder->on_packet) {
+      rtp_decoder->on_packet((uint8_t*)au.data, au.len, rtp_decoder->user_data);
+    }
+  }
+  return (int)size;
+}
+
 /* The payload of a received packet: past the CSRC list and the header-extension block
  * (a browser sets X once transport-cc is negotiated) and short of RTP padding. False for a
  * packet whose header claims more than it carries. */
-static int rtp_payload_span(const uint8_t* buf, size_t size, size_t* off, size_t* len) {
+int rtp_payload_span(const uint8_t* buf, size_t size, size_t* off, size_t* len) {
   if (size < sizeof(RtpHeader)) return 0;
   const RtpHeader* h = (const RtpHeader*)buf;
   size_t o = sizeof(RtpHeader) + 4u * h->csrccount;
@@ -827,8 +885,27 @@ void rtp_decoder_init(RtpDecoder* rtp_decoder, MediaCodec codec, RtpOnPacket on_
   rtp_decoder->user_data = user_data;
   rtp_decoder->nalu_buf = NULL;
   rtp_decoder->nalu_offset = 0;
+  rtp_decoder->codec = codec;
+  rtp_decoder->on_video_au = NULL;
+  rtp_decoder->au_user = NULL;
+  rtp_decoder->h265 = NULL;
+  rtp_decoder->au_buf = NULL;
+  rtp_decoder->au_len = 0;
+  rtp_decoder->au_have = 0;
+  rtp_decoder->au_key = 0;
+  rtp_decoder->au_damaged = 0;
+  rtp_decoder->fu_open = 0;
+  rtp_decoder->au_poison = 0;
+  rtp_decoder->have_seq = 0;
+  rtp_decoder->last_seq = 0;
+  rtp_decoder->pending_disc = 0;
+  rtp_decoder->dropped_aus = 0;
+  rtp_decoder->h265_dropped_seen = 0;
 
   switch (codec) {
+    case CODEC_H265:
+      rtp_decoder->decode_func = rtp_decode_h265; /* its buffer is allocated by rtp_decoder_set_au_sink */
+      break;
     case CODEC_H264:
       rtp_decoder->decode_func = rtp_decode_h264;
       /* Allocate per-decoder H.264 FU-A reassembly buffer. */
@@ -844,7 +921,57 @@ void rtp_decoder_init(RtpDecoder* rtp_decoder, MediaCodec codec, RtpOnPacket on_
   }
 }
 
+int rtp_decoder_set_au_sink(RtpDecoder* rtp_decoder, RtpOnVideoAu cb, void* user_data) {
+  rtp_decoder->on_video_au = cb;
+  rtp_decoder->au_user = user_data;
+  if (cb && rtp_decoder->codec == CODEC_H265 && !rtp_decoder->h265) {
+    rtp_decoder->h265 = (RxH265*)malloc(sizeof(RxH265));
+    if (!rtp_decoder->h265) return -1;
+    if (rx_h265_init(rtp_decoder->h265, CONFIG_MAX_NALU_SIZE) != 0) {
+      free(rtp_decoder->h265);
+      rtp_decoder->h265 = NULL;
+      return -1;
+    }
+  }
+  if (cb && rtp_decoder->codec == CODEC_H264 && !rtp_decoder->au_buf) {
+    rtp_decoder->au_buf = (uint8_t*)malloc(CONFIG_MAX_NALU_SIZE);
+    if (!rtp_decoder->au_buf) return -1;
+  }
+  return 0;
+}
+
+void rtp_decoder_discontinuity(RtpDecoder* rtp_decoder) {
+  rtp_decoder->nalu_offset = 0;
+  rtp_decoder->fu_open = 0;
+  rtp_decoder->have_seq = 0;
+  rtp_decoder->pending_disc = 1;
+  if (rtp_decoder->h265) {
+    rx_h265_discontinuity(rtp_decoder->h265);
+    return;
+  }
+  rtp_decoder->au_poison = 1;
+  if (rtp_decoder->au_have) rtp_decoder->au_damaged = 1;
+}
+
+int rtp_decoder_ok(const RtpDecoder* rtp_decoder) {
+  if (rtp_decoder->codec == CODEC_H265) return rtp_decoder->on_video_au == NULL || rtp_decoder->h265 != NULL;
+  if (rtp_decoder->codec == CODEC_H264) return rtp_decoder->nalu_buf != NULL;
+  return 1;
+}
+
+uint32_t rtp_decoder_dropped_aus(const RtpDecoder* rtp_decoder) {
+  return rtp_decoder->dropped_aus;
+}
+
 void rtp_decoder_deinit(RtpDecoder* rtp_decoder) {
+  if (rtp_decoder->h265) {
+    rx_h265_deinit(rtp_decoder->h265);
+    free(rtp_decoder->h265);
+    rtp_decoder->h265 = NULL;
+  }
+  free(rtp_decoder->au_buf);
+  rtp_decoder->au_buf = NULL;
+  rtp_decoder->on_video_au = NULL;
   if (rtp_decoder->nalu_buf) {
     free(rtp_decoder->nalu_buf);
     rtp_decoder->nalu_buf = NULL;
@@ -855,8 +982,68 @@ void rtp_decoder_deinit(RtpDecoder* rtp_decoder) {
   rtp_decoder->user_data = NULL;
 }
 
+/* H.264 access units: NALs are collected until the marker; an access unit that lost data is
+ * dropped whole at its marker, never delivered in part. */
+static int rtp_decode_h264_au(RtpDecoder* d, uint8_t* buf, size_t size) {
+  if (size < sizeof(RtpHeader)) return -1;
+  const RtpHeader* h = (const RtpHeader*)buf;
+  uint32_t ts = ntohl(h->timestamp);
+  uint16_t seq = ntohs(h->seq_number);
+  const int marker = h->markerbit;
+  size_t poff, plen;
+  if (!rtp_payload_span(buf, size, &poff, &plen)) return -1;
+
+  if (d->au_have && ts != d->au_ts) { /* the previous access unit never reached its marker */
+    d->dropped_aus++;
+    d->pending_disc = 1;
+    d->au_have = 0;
+    d->nalu_offset = 0; /* its open fragment cannot continue into another timestamp */
+    d->fu_open = 0;
+  }
+  if (!d->au_have) {
+    d->au_have = 1;
+    d->au_ts = ts;
+    d->au_len = 0;
+    d->au_key = 0;
+    d->au_damaged = d->au_poison;
+  }
+  if (d->have_seq && seq != (uint16_t)(d->last_seq + 1)) {
+    d->au_damaged = 1;
+    d->nalu_offset = 0;
+    d->fu_open = 0;
+  }
+  d->last_seq = seq;
+  d->have_seq = 1;
+
+  /* The H.264 depacketizer reads the payload at the fixed 12-byte offset; a sender's CSRCs,
+   * header extensions (transport-cc, abs-capture-time) and padding are folded out first. */
+  if (poff != sizeof(RtpHeader)) memmove(buf + sizeof(RtpHeader), buf + poff, plen);
+  int ret = d->decode_func(d, buf, sizeof(RtpHeader) + plen);
+  if (ret < 0) d->au_damaged = 1;
+
+  if (marker) {
+    if (!rtp_au_complete(d->au_damaged, d->fu_open, d->au_len)) {
+      d->dropped_aus++;
+      d->pending_disc = 1;
+    } else {
+      int disc = d->pending_disc;
+      d->pending_disc = 0;
+      d->on_video_au(d->au_buf, d->au_len, ts, d->au_key, disc, d->au_user);
+    }
+    d->fu_open = 0;
+    d->au_have = 0;
+    d->au_len = 0;
+    d->au_key = 0;
+    d->au_damaged = 0;
+    d->au_poison = 0;
+    d->nalu_offset = 0;
+  }
+  return ret;
+}
+
 int rtp_decoder_decode(RtpDecoder* rtp_decoder, const uint8_t* buf, size_t size) {
   if (rtp_decoder->decode_func == NULL)
     return -1;
+  if (rtp_decoder->on_video_au && rtp_decoder->codec == CODEC_H264) return rtp_decode_h264_au(rtp_decoder, (uint8_t*)buf, size);
   return rtp_decoder->decode_func(rtp_decoder, (uint8_t*)buf, size);
 }

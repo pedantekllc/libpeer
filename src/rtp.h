@@ -19,6 +19,7 @@
 
 #include "config.h"
 #include "peer_connection.h"
+#include "rx_h265.h"
 
 typedef enum RtpPayloadType {
 
@@ -112,6 +113,25 @@ typedef void (*RtpOnPacket)(uint8_t* packet, size_t bytes, void* user_data);
 typedef void (*RtpOnAudioPacket)(uint8_t* payload, size_t bytes, uint32_t rtp_ts, uint16_t seq,
                                  void* user_data);
 
+/* A whole received video access unit: Annex-B bytes (4-byte start code before every NAL), the
+ * RTP timestamp, whether it holds an IDR/IRAP picture, and whether an access unit was dropped
+ * or a loss declared since the previous delivery (`discontinuity`). `annexb` is valid for the
+ * call. */
+typedef void (*RtpOnVideoAu)(const uint8_t* annexb, size_t len, uint32_t rtp_ts, int is_key, int discontinuity,
+                             void* user_data);
+
+/* The one completeness rule of a received access unit, shared by the H.264 and H.265
+ * depacketizers: at its marker it is delivered only if no data was lost and no fragmented NAL is
+ * still open, and it holds at least one NAL. */
+static inline int rtp_au_complete(int damaged, int fragment_open, size_t len) {
+  return !damaged && !fragment_open && len > 0;
+}
+
+/* The payload of a received packet: past the CSRC list and the header-extension block and short
+ * of RTP padding. 0 for a packet whose header claims more than it carries; else 1 with the
+ * payload at [*off, *off + *len). */
+int rtp_payload_span(const uint8_t* buf, size_t size, size_t* off, size_t* len);
+
 struct RtpDecoder {
   RtpPayloadType type;
   RtpOnPacket on_packet;
@@ -125,6 +145,25 @@ struct RtpDecoder {
    * rtp_decoder_deinit().                                                   */
   uint8_t* nalu_buf;   /* CONFIG_MAX_NALU_SIZE bytes */
   int      nalu_offset;
+  /* Whole-access-unit delivery (the receive path): when set, video reaches `on_video_au`
+   * once per access unit, for H.264 and H.265, and `on_packet` is not called. */
+  MediaCodec codec;
+  RtpOnVideoAu on_video_au;
+  void* au_user;
+  RxH265* h265;      /* CODEC_H265 depacketizer state */
+  uint8_t* au_buf;   /* CODEC_H264 access-unit collector (NALs appended until the marker) */
+  size_t au_len;
+  uint32_t au_ts;
+  int au_have;
+  int au_key;
+  int au_damaged;       /* the access unit in flight lost data; dropped at its marker */
+  int fu_open;          /* H.264: a fragmented NAL is mid-flight */
+  int au_poison;        /* a loss was declared: the next access unit to its marker is dropped */
+  int have_seq;
+  uint16_t last_seq;
+  int pending_disc;     /* an access unit was dropped or a loss declared since the last delivery */
+  uint32_t dropped_aus; /* access units dropped as damaged */
+  uint32_t h265_dropped_seen;
 };
 
 struct RtpEncoder {
@@ -247,6 +286,21 @@ void rtp_decoder_init(RtpDecoder* rtp_decoder, MediaCodec codec, RtpOnPacket on_
 void rtp_decoder_deinit(RtpDecoder* rtp_decoder);
 
 int rtp_decoder_decode(RtpDecoder* rtp_decoder, const uint8_t* data, size_t size);
+
+/* Deliver whole access units to `cb` instead of NALs (H.264) / instead of `on_packet` (H.265).
+ * Call right after rtp_decoder_init. 0 on success. */
+int rtp_decoder_set_au_sink(RtpDecoder* rtp_decoder, RtpOnVideoAu cb, void* user_data);
+
+/* A sequence gap was declared lost: the access unit in flight, or the one the lost packets
+ * belonged to, can no longer be completed. It is dropped whole at its marker, and the next
+ * delivery carries `discontinuity`. */
+void rtp_decoder_discontinuity(RtpDecoder* rtp_decoder);
+
+/* Access units dropped as damaged since init. */
+uint32_t rtp_decoder_dropped_aus(const RtpDecoder* rtp_decoder);
+
+/* 1 when init allocated everything the codec's depacketizer needs; 0 after an allocation failure. */
+int rtp_decoder_ok(const RtpDecoder* rtp_decoder);
 
 uint32_t rtp_get_ssrc(uint8_t* packet);
 
