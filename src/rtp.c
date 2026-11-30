@@ -118,6 +118,10 @@ void rtp_playout_delay_encode(uint32_t min_ms, uint32_t max_ms, uint8_t out[3]) 
   out[2] = (uint8_t)(hi & 0xFF);
 }
 
+uint32_t rtp_playout_delay_min_ms(const uint8_t data[3]) {
+  return (uint32_t)(((uint32_t)data[0] << 4) | (data[1] >> 4)) * 10u;
+}
+
 size_t rtp_insert_extensions_pd(uint8_t* data, size_t size, int has_capture_time, uint64_t capture_ntp, uint8_t pd_id,
                                 const uint8_t pd[3]) {
   if (pd_id == 0 || pd_id > 14 || !pd)

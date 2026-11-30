@@ -183,6 +183,12 @@ int peer_connection_playout_delay_negotiated(PeerConnection* pc);
  * extension is written only when negotiated. */
 void peer_connection_set_playout_delay(PeerConnection* pc, uint32_t min_ms, uint32_t max_ms, int include);
 
+/* Receive path: the playout-delay minimum, in milliseconds, of the latest media packet that
+ * carried the extension. Returns 1 and sets *min_ms when the offer carried the extension and a
+ * packet has carried it; 0 otherwise (nothing is written). Called from within `onvideoau`, on the
+ * thread that delivers access units. */
+int peer_connection_rx_playout_delay_min(PeerConnection* pc, uint32_t* min_ms);
+
 /* The caller's send queue behind the access unit being sent: its bytes and how long its
  * oldest entry has waited. Called by the pacer on the send path, once per video packet. */
 typedef void (*peer_backlog_fn)(void* ctx, uint64_t* bytes, uint64_t* oldest_wait_ns);

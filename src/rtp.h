@@ -208,6 +208,10 @@ struct RtpEncoder {
  * RTP_PLAYOUT_DELAY_MAX_MS; the maximum is raised to the minimum when below it). */
 void rtp_playout_delay_encode(uint32_t min_ms, uint32_t max_ms, uint8_t out[3]);
 
+/* The minimum of the playout-delay extension's data bytes, in milliseconds (the 12-bit field
+ * times 10). The inverse of rtp_playout_delay_encode for the minimum. */
+uint32_t rtp_playout_delay_min_ms(const uint8_t data[3]);
+
 /* Convert a CLOCK_REALTIME (or realtime-derived) nanosecond timestamp to a
  * 64-bit NTP timestamp (RFC 3550):
  *   high 32 bits = seconds since NTP epoch (1900-01-01), i.e. unix_sec + 2208988800
