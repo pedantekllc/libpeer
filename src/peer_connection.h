@@ -202,6 +202,9 @@ int peer_connection_test_open_receive(PeerConnection* pc, const uint8_t in_key[3
 /* Test-only: one packet as it arrives from the wire (SRTP or SRTCP), through the loop's media
  * dispatch, with the clock at `now_ms`; then the receive path's timers run. */
 void peer_connection_test_receive(PeerConnection* pc, const uint8_t* wire, size_t len, uint64_t now_ms);
+/* Test-only, sender: installs an inbound SRTP session with the 30-byte master key||salt so
+ * peer_connection_test_receive can deliver SRTCP (receiver feedback) to a sending connection. */
+int peer_connection_test_open_srtcp_in(PeerConnection* pc, const uint8_t in_key[30]);
 /* Test-only: the receive path's timers (reorder release, NACK, PLI, receiver report) at `now_ms`. */
 void peer_connection_test_rx_tick(PeerConnection* pc, uint64_t now_ms);
 /* Test-only: the video packet and payload-octet totals the sender report carries. */
@@ -560,6 +563,11 @@ int peer_connection_add_ice_candidate(PeerConnection* pc, char* ice_candidate);
 /* Send a PLI for `ssrc` (SRTCP-protected). 0 when it was sent, -1 when the connection is not
  * completed, protection failed, or the send failed. */
 int peer_connection_send_rtcp_pil(PeerConnection* pc, uint32_t ssrc);
+
+/* The video media SSRC of the remote description (the first SSRC of an ssrc-group:FID, else the
+ * first a=ssrc of the video section). 1 and *ssrc when a remote description named one; 0 when
+ * none has (*ssrc untouched). */
+int peer_connection_remote_video_ssrc(PeerConnection* pc, uint32_t* ssrc);
 
 #ifdef __cplusplus
 }

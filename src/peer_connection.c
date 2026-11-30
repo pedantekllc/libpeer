@@ -2078,8 +2078,42 @@ static void peer_connection_on_srtp(PeerConnection* pc) {
   }
 }
 
+int peer_connection_test_open_srtcp_in(PeerConnection* pc, const uint8_t in_key[30]) {
+  if (!pc) return -1;
+  DtlsSrtp* d = &pc->dtls_srtp;
+  memset(&d->remote_policy, 0, sizeof(d->remote_policy));
+  srtp_crypto_policy_set_rtp_default(&d->remote_policy.rtp);
+  srtp_crypto_policy_set_rtcp_default(&d->remote_policy.rtcp);
+  memcpy(d->remote_policy_key, in_key, sizeof(d->remote_policy_key));
+  d->remote_policy.ssrc.type = ssrc_any_inbound;
+  d->remote_policy.key = d->remote_policy_key;
+  if (srtp_create(&d->srtp_in, &d->remote_policy) != srtp_err_status_ok) return -1;
+  /* the outbound session is created too: teardown releases both once the state is CONNECTED */
+  memset(&d->local_policy, 0, sizeof(d->local_policy));
+  srtp_crypto_policy_set_rtp_default(&d->local_policy.rtp);
+  srtp_crypto_policy_set_rtcp_default(&d->local_policy.rtcp);
+  memcpy(d->local_policy_key, in_key, sizeof(d->local_policy_key));
+  d->local_policy.ssrc.type = ssrc_any_outbound;
+  d->local_policy.key = d->local_policy_key;
+  if (srtp_create(&d->srtp_out, &d->local_policy) != srtp_err_status_ok) return -1;
+  d->state = DTLS_SRTP_STATE_CONNECTED;
+  return 0;
+}
+
+int peer_connection_remote_video_ssrc(PeerConnection* pc, uint32_t* ssrc) {
+  (void)pc;
+  (void)ssrc;
+  return 0;
+}
+
 void peer_connection_test_receive(PeerConnection* pc, const uint8_t* wire, size_t len, uint64_t now_ms) {
-  if (!pc || !pc->rx || len > sizeof(pc->agent_buf)) return;
+  if (!pc || len > sizeof(pc->agent_buf)) return;
+  if (!pc->rx) { /* a sender: SRTCP feedback only */
+    memcpy(pc->agent_buf, wire, len);
+    pc->agent_ret = (int)len;
+    if (rtcp_probe(pc->agent_buf, pc->agent_ret)) peer_connection_on_srtcp(pc);
+    return;
+  }
   pc->rx->clock_driven = 1;
   pc->rx->clock_ms = now_ms;
   memcpy(pc->agent_buf, wire, len);

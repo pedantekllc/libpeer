@@ -188,14 +188,26 @@ static int twcc_have(const RxTwcc* t, uint16_t seq) {
   return ((t->have[i / 8] >> (i % 8)) & 1) && t->tag[i] == seq;
 }
 
+static void twcc_resync(RxTwcc* t, uint16_t seq) {
+  memset(t->have, 0, sizeof(t->have));
+  t->next_report = seq;
+  t->highest = seq;
+}
+
 void rx_twcc_on_packet(RxTwcc* t, uint16_t seq, int64_t arrival_us) {
   if (!t->started) {
     t->started = 1;
-    t->next_report = seq;
-    t->highest = seq;
+    twcc_resync(t, seq);
   } else {
-    if ((uint16_t)(seq - t->next_report) >= 0x8000) return; /* behind its report: lost */
-    if ((uint16_t)(seq - t->next_report) >= RX_TWCC_WINDOW) return; /* beyond the window */
+    uint16_t ahead = (uint16_t)(seq - t->next_report);
+    uint16_t behind = (uint16_t)(t->next_report - seq);
+    if (ahead < 0x8000) {
+      if (ahead >= RX_TWCC_WINDOW) twcc_resync(t, seq); /* a jump past the window: what was pending is abandoned */
+    } else if (behind > RX_TWCC_WINDOW) {
+      twcc_resync(t, seq); /* a restart far behind the reports */
+    } else {
+      return; /* a straggler behind its report: lost */
+    }
     if ((uint16_t)(seq - t->highest) < 0x8000) t->highest = seq;
   }
   unsigned i = seq % RX_TWCC_WINDOW;
@@ -209,9 +221,9 @@ int rx_twcc_pending(const RxTwcc* t) {
          (uint16_t)(t->highest - t->next_report) < RX_TWCC_WINDOW;
 }
 
-size_t rx_twcc_build(RxTwcc* t, uint32_t sender_ssrc, uint32_t media_ssrc, uint8_t* out, size_t cap) {
-  if (!rx_twcc_pending(t)) return 0;
-  size_t count = (size_t)(uint16_t)(t->highest - t->next_report) + 1;
+/* One feedback for the first `count` pending sequence numbers; 0 when it does not fit `cap`. */
+static size_t twcc_build_count(RxTwcc* t, uint32_t sender_ssrc, uint32_t media_ssrc, size_t count, uint8_t* out,
+                               size_t cap) {
   twcc_status* results = (twcc_status*)calloc(count, sizeof(*results));
   if (!results) return 0;
   /* The reference time is the first received arrival in 64 ms units; deltas are in 250 us ticks
@@ -249,13 +261,23 @@ size_t rx_twcc_build(RxTwcc* t, uint32_t sender_ssrc, uint32_t media_ssrc, uint8
   fb.results = results;
   int n = twcc_encode(&fb, out, cap);
   free(results);
-  if (n <= 0) return 0;
+  return n > 0 ? (size_t)n : 0;
+}
+
+size_t rx_twcc_build(RxTwcc* t, uint32_t sender_ssrc, uint32_t media_ssrc, uint8_t* out, size_t cap) {
+  if (!rx_twcc_pending(t)) return 0;
+  size_t count = (size_t)(uint16_t)(t->highest - t->next_report) + 1;
+  /* A report that does not fit `cap` is halved until it does: the rest stays pending for the next
+   * call, so a burst never wedges the feedback. */
+  size_t n = 0;
+  while (count > 0 && (n = twcc_build_count(t, sender_ssrc, media_ssrc, count, out, cap)) == 0) count /= 2;
+  if (n == 0) return 0; /* `cap` cannot hold even one packet's status */
   for (size_t k = 0; k < count; k++) {
     unsigned i = (uint16_t)(t->next_report + k) % RX_TWCC_WINDOW;
     t->have[i / 8] &= (uint8_t)~(1u << (i % 8));
   }
-  t->next_report = (uint16_t)(t->highest + 1);
+  t->next_report = (uint16_t)(t->next_report + count);
   t->fb_count++;
   t->reported_total += (uint32_t)count;
-  return (size_t)n;
+  return n;
 }
