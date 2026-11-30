@@ -28,8 +28,56 @@
 // genuinely relay-only peer still connects promptly.
 #define AGENT_PAIR_SETTLE_MS 150
 
+/* 1 when the policy lets a candidate of `type` be used as it is. A peer-reflexive candidate is
+ * judged by where it came from (agent_source_allowed), not by its type. */
+static int agent_type_allowed(const Agent* agent, IceCandidateType type) {
+  switch (agent->path_policy) {
+    case PEER_PATH_ANY:
+      return 1;
+    case PEER_PATH_DIRECT:
+      return type == ICE_CANDIDATE_TYPE_HOST || type == ICE_CANDIDATE_TYPE_SRFLX;
+    case PEER_PATH_LAN_ONLY:
+      return type == ICE_CANDIDATE_TYPE_HOST;
+  }
+  return 0;
+}
+
+static int addr_same_ip(const Address* a, const Address* b) {
+  if (a->family != b->family) return 0;
+  if (a->family == AF_INET6) return memcmp(&a->sin6.sin6_addr, &b->sin6.sin6_addr, sizeof(a->sin6.sin6_addr)) == 0;
+  return memcmp(&a->sin.sin_addr, &b->sin.sin_addr, sizeof(a->sin.sin_addr)) == 0;
+}
+
+/* Keep the candidate in the table, or, when the policy drops it, remember a relay's address so
+ * its traffic is refused by provenance. */
+int agent_remote_candidate_permitted(Agent* agent, const IceCandidate* c) {
+  if (agent_type_allowed(agent, c->type)) return 1;
+  if (c->type == ICE_CANDIDATE_TYPE_RELAY && agent->excluded_relays_num < AGENT_MAX_CANDIDATES)
+    agent->excluded_relays[agent->excluded_relays_num++] = c->addr;
+  return 0;
+}
+
+/* 1 when traffic from `from` may be used under the policy: its address is one of the remote's
+ * allowed candidates, or shares the address of one (a NAT rebinding of an allowed path). A
+ * relay's address, and a source of unknown origin, are refused when the policy restricts paths. */
+static int agent_source_allowed(const Agent* agent, const Address* from) {
+  if (agent->path_policy == PEER_PATH_ANY) return 1;
+  for (int i = 0; i < agent->excluded_relays_num; i++)
+    if (addr_equal(&agent->excluded_relays[i], from)) return 0;
+  for (int i = 0; i < agent->remote_candidates_count; i++) {
+    const IceCandidate* c = &agent->remote_candidates[i];
+    if (c->type == ICE_CANDIDATE_TYPE_PRFLX) {
+      if (addr_equal(&c->addr, from)) return 1; /* accepted earlier on the same terms */
+      continue;
+    }
+    if (agent_type_allowed(agent, c->type) && addr_same_ip(&c->addr, from)) return 1;
+  }
+  return 0;
+}
+
 void agent_clear_candidates(Agent* agent) {
   int i;
+  agent->excluded_relays_num = 0;
   agent->local_candidates_count = 0;
   agent->remote_candidates_count = 0;
   agent->candidate_pairs_num = 0;
@@ -235,6 +283,7 @@ void agent_gather_host_candidates(Agent* agent) { agent_create_host_addr(agent);
 static int gather_time_reached(uint32_t now, uint32_t at) { return (int32_t)(now - at) >= 0; }
 
 static int agent_add_local_candidate(Agent* agent, IceCandidateType type, const Address* addr) {
+  if (!agent_type_allowed(agent, type)) return -1;
   if (agent->local_candidates_count >= AGENT_MAX_CANDIDATES) {
     LOGW("gather: local candidate table full");
     return -1;
@@ -301,6 +350,10 @@ int agent_gather_begin(Agent* agent, const char* urls, const char* username, con
   const int is_turn = strncmp(urls, "turn:", 5) == 0;
   if (!is_turn && strncmp(urls, "stun:", 5) != 0) {
     LOGE("Unknown ICE server scheme: %s", urls);
+    return 0;
+  }
+  if (!agent_type_allowed(agent, is_turn ? ICE_CANDIDATE_TYPE_RELAY : ICE_CANDIDATE_TYPE_SRFLX)) {
+    LOGD("ICE server %s skipped by the path policy", urls);
     return 0;
   }
   if (is_turn && (!username || !username[0] || !credential || !credential[0])) {
@@ -744,6 +797,12 @@ int agent_add_prflx_candidate(Agent* agent, Address* addr) {
   int i;
   char addr_string[ADDRSTRLEN];
 
+  if (!agent_source_allowed(agent, addr)) {
+    addr_to_string(addr, addr_string, sizeof(addr_string));
+    LOGI("Refused peer-reflexive candidate %s:%d: not an allowed path", addr_string, addr->port);
+    return -1;
+  }
+
   // Already known (host/srflx/relay/prflx)? Nothing to learn.
   for (i = 0; i < agent->remote_candidates_count; i++) {
     if (addr_equal(&agent->remote_candidates[i].addr, addr)) {
@@ -798,6 +857,7 @@ void agent_process_stun_request(Agent* agent, StunMessage* stun_msg, Address* ad
   switch (stun_msg->stunmethod) {
     case STUN_METHOD_BINDING:
       if (stun_msg_is_valid(stun_msg->buf, stun_msg->size, agent->local_upwd) == 0) {
+        if (!agent_source_allowed(agent, addr)) break; /* a path the policy excludes: no response */
         header = (StunHeader*)stun_msg->buf;
         memcpy(agent->transaction_id, header->transaction_id, sizeof(header->transaction_id));
         agent_create_binding_response(agent, &msg, addr);
@@ -995,7 +1055,8 @@ void agent_set_remote_description(Agent* agent, char* description) {
             break;
           }
         }
-        if (i == agent->remote_candidates_count) {
+        if (i == agent->remote_candidates_count &&
+            agent_remote_candidate_permitted(agent, &agent->remote_candidates[agent->remote_candidates_count])) {
           agent->remote_candidates_count++;
         }
       }

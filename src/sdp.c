@@ -285,3 +285,221 @@ void sdp_create(char* sdp, int b_video, int b_audio, int b_datachannel) {
 
   sdp_append(sdp, bundle);
 }
+
+/* ── Receiving a video offer ──────────────────────────────────────────────── */
+
+typedef struct {
+  const char* p;
+} SdpLines;
+
+/* Next line of `l` without its terminator; 0 at the end. */
+static int sdp_next_line(SdpLines* l, const char** line, size_t* len) {
+  if (!l->p || !*l->p) return 0;
+  const char* eol = l->p;
+  while (*eol && *eol != '\n') eol++;
+  size_t n = (size_t)(eol - l->p);
+  *line = l->p;
+  *len = (n > 0 && l->p[n - 1] == '\r') ? n - 1 : n;
+  l->p = *eol ? eol + 1 : eol;
+  return 1;
+}
+
+static int sdp_has_prefix(const char* line, size_t len, const char* prefix) {
+  size_t n = strlen(prefix);
+  return len >= n && strncmp(line, prefix, n) == 0;
+}
+
+/* The decimal number at `s`, or -1. */
+static long sdp_num(const char* s, size_t len, const char** end) {
+  size_t i = 0;
+  long v = 0;
+  while (i < len && s[i] >= '0' && s[i] <= '9' && v < 100000000L) v = v * 10 + (s[i++] - '0');
+  if (i == 0) return -1;
+  if (end) *end = s + i;
+  return v;
+}
+
+void sdp_parse_video_offer(const char* sdp, SdpVideoOffer* out) {
+  memset(out, 0, sizeof(*out));
+  struct {
+    uint8_t pt;
+    int has_apt;
+    uint8_t apt;
+  } rtx[SDP_OFFER_MAX_PTS];
+  int n_rtx = 0;
+  int in_video = 0, seen_video = 0;
+  int fid = 0;
+  uint32_t fid_a = 0, fid_b = 0;
+  SdpLines l = {sdp};
+  const char* line;
+  size_t len;
+  while (sdp_next_line(&l, &line, &len)) {
+    if (sdp_has_prefix(line, len, "m=")) {
+      in_video = sdp_has_prefix(line, len, "m=video ") && !seen_video;
+      if (in_video) seen_video = 1;
+      continue;
+    }
+    if (!in_video) continue;
+    if (sdp_has_prefix(line, len, "a=ssrc-group:FID ")) {
+      const char* e;
+      long a = sdp_num(line + 17, len - 17, &e);
+      if (a >= 0 && e < line + len) {
+        long b = sdp_num(e + 1, (size_t)(line + len - e - 1), NULL);
+        if (b >= 0) {
+          fid = 1;
+          fid_a = (uint32_t)a;
+          fid_b = (uint32_t)b;
+        }
+      }
+    } else if (sdp_has_prefix(line, len, "a=ssrc:")) {
+      long v = sdp_num(line + 7, len - 7, NULL);
+      if (v >= 0 && !out->has_media_ssrc) {
+        out->has_media_ssrc = 1;
+        out->media_ssrc = (uint32_t)v;
+      }
+    } else if (sdp_has_prefix(line, len, "a=rtpmap:")) {
+      const char* e;
+      long pt = sdp_num(line + 9, len - 9, &e);
+      if (pt < 0 || pt > 127 || e >= line + len) continue;
+      const char* name = e + 1;
+      size_t nl = (size_t)(line + len - name);
+      if (nl >= 10 && strncmp(name, "H264/90000", 10) == 0 && out->n_media < SDP_OFFER_MAX_PTS) {
+        out->media[out->n_media].pt = (uint8_t)pt;
+        out->media[out->n_media++].codec = SDP_VIDEO_H264;
+      } else if (nl >= 10 && strncmp(name, "H265/90000", 10) == 0 && out->n_media < SDP_OFFER_MAX_PTS) {
+        out->media[out->n_media].pt = (uint8_t)pt;
+        out->media[out->n_media++].codec = SDP_VIDEO_H265;
+      } else if (nl >= 9 && strncmp(name, "rtx/90000", 9) == 0 && n_rtx < SDP_OFFER_MAX_PTS) {
+        rtx[n_rtx].pt = (uint8_t)pt;
+        rtx[n_rtx].has_apt = 0;
+        n_rtx++;
+      }
+    } else if (sdp_has_prefix(line, len, "a=fmtp:")) {
+      const char* e;
+      long pt = sdp_num(line + 7, len - 7, &e);
+      if (pt < 0) continue;
+      for (const char* q = e; q + 4 <= line + len; q++) {
+        if (strncmp(q, "apt=", 4) != 0) continue;
+        long apt = sdp_num(q + 4, (size_t)(line + len - q - 4), NULL);
+        for (int i = 0; apt >= 0 && apt <= 127 && i < n_rtx; i++)
+          if (rtx[i].pt == pt) {
+            rtx[i].has_apt = 1;
+            rtx[i].apt = (uint8_t)apt;
+          }
+        break;
+      }
+    }
+  }
+  if (fid) {
+    out->has_media_ssrc = 1;
+    out->media_ssrc = fid_a;
+    out->has_rtx_ssrc = 1;
+    out->rtx_ssrc = fid_b;
+  }
+  for (int i = 0; i < n_rtx; i++)
+    if (rtx[i].has_apt) {
+      out->rtx[out->n_rtx].pt = rtx[i].pt;
+      out->rtx[out->n_rtx++].apt = rtx[i].apt;
+    }
+}
+
+int sdp_offer_media_pt(const SdpVideoOffer* offer, SdpVideoCodec codec, uint8_t* pt) {
+  for (int i = 0; i < offer->n_media; i++)
+    if (offer->media[i].codec == codec) {
+      *pt = offer->media[i].pt;
+      return 1;
+    }
+  return 0;
+}
+
+int sdp_offer_rtx_pt(const SdpVideoOffer* offer, uint8_t apt, uint8_t* pt) {
+  for (int i = 0; i < offer->n_rtx; i++)
+    if (offer->rtx[i].apt == apt) {
+      *pt = offer->rtx[i].pt;
+      return 1;
+    }
+  return 0;
+}
+
+/* 1 when the attribute line `a=<name>:<pt> ...` names `pt`, or the wildcard `*`. */
+static int sdp_line_names_pt(const char* line, size_t len, size_t prefix, int pt) {
+  if (len > prefix && line[prefix] == '*') return 1;
+  return sdp_num(line + prefix, len - prefix, NULL) == pt;
+}
+
+int sdp_append_recv_answer(char* sdp, const char* offer, SdpVideoCodec codec, uint32_t local_ssrc) {
+  SdpVideoOffer o;
+  sdp_parse_video_offer(offer, &o);
+  uint8_t media_pt, rtx_pt;
+  if (!sdp_offer_media_pt(&o, codec, &media_pt)) return -1;
+  const int has_rtx = sdp_offer_rtx_pt(&o, media_pt, &rtx_pt);
+
+  int in_video = 0, seen_video = 0, wrote_video = 0;
+  char mid_line[64] = "";
+  SdpLines l = {offer};
+  const char* line;
+  size_t len;
+  /* Pass 1: the video section. */
+  while (sdp_next_line(&l, &line, &len)) {
+    if (sdp_has_prefix(line, len, "m=")) {
+      in_video = sdp_has_prefix(line, len, "m=video ") && !seen_video;
+      if (in_video) {
+        seen_video = 1;
+        if (has_rtx)
+          sdp_append(sdp, "m=video 9 UDP/TLS/RTP/SAVPF %d %d", media_pt, rtx_pt);
+        else
+          sdp_append(sdp, "m=video 9 UDP/TLS/RTP/SAVPF %d", media_pt);
+        sdp_append(sdp, "c=IN IP4 0.0.0.0");
+        wrote_video = 1;
+      }
+      continue;
+    }
+    if (!in_video) continue;
+    if (sdp_has_prefix(line, len, "a=rtcp-fb:") && (sdp_line_names_pt(line, len, 10, media_pt) ||
+                                                    (has_rtx && sdp_line_names_pt(line, len, 10, rtx_pt)))) {
+      sdp_append(sdp, "%.*s", (int)len, line);
+    } else if (sdp_has_prefix(line, len, "a=rtpmap:") || sdp_has_prefix(line, len, "a=fmtp:")) {
+      size_t prefix = sdp_has_prefix(line, len, "a=rtpmap:") ? 9 : 7;
+      if (sdp_line_names_pt(line, len, prefix, media_pt) || (has_rtx && sdp_line_names_pt(line, len, prefix, rtx_pt)))
+        sdp_append(sdp, "%.*s", (int)len, line);
+    } else if (sdp_has_prefix(line, len, "a=extmap:")) {
+      /* The id and URI, without the offered direction. */
+      const char* e;
+      long id = sdp_num(line + 9, len - 9, &e);
+      const char* sp = memchr(line, ' ', len);
+      if (id >= 0 && sp) sdp_append(sdp, "a=extmap:%ld %.*s", id, (int)(line + len - sp - 1), sp + 1);
+    } else if (sdp_has_prefix(line, len, "a=mid:")) {
+      snprintf(mid_line, sizeof(mid_line), "%.*s", (int)len, line);
+    }
+  }
+  if (!wrote_video) return -1;
+  sdp_append(sdp, "a=recvonly");
+  if (mid_line[0]) sdp_append(sdp, "%s", mid_line);
+  sdp_append(sdp, "a=rtcp-mux");
+  sdp_append(sdp, "a=ssrc:%u cname:wall-viewer", (unsigned)local_ssrc);
+
+  /* Pass 2: every other offered media is rejected so the answer matches the offer. */
+  l.p = offer;
+  seen_video = 0;
+  int rejecting = 0;
+  while (sdp_next_line(&l, &line, &len)) {
+    if (sdp_has_prefix(line, len, "m=")) {
+      rejecting = 0;
+      if (sdp_has_prefix(line, len, "m=video ") && !seen_video) {
+        seen_video = 1;
+        continue;
+      }
+      /* m=<media> <port> <proto> <fmt>... -> port 0, first fmt only */
+      char media[16], proto[48], fmt[32];
+      int port;
+      if (sscanf(line + 2, "%15s %d %47s %31s", media, &port, proto, fmt) == 4) {
+        sdp_append(sdp, "m=%s 0 %s %s", media, proto, fmt);
+        sdp_append(sdp, "c=IN IP4 0.0.0.0");
+        rejecting = 1;
+      }
+      continue;
+    }
+    if (rejecting && sdp_has_prefix(line, len, "a=mid:")) sdp_append(sdp, "%.*s", (int)len, line);
+  }
+  return 0;
+}

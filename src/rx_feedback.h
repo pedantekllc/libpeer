@@ -17,18 +17,19 @@
 #define RX_NACK_HISTORY 1024 /* sequence numbers remembered as already requested */
 
 typedef struct {
-  uint8_t requested[RX_NACK_HISTORY / 8];
-  uint16_t tag[RX_NACK_HISTORY]; /* the seq a bit belongs to, so a stale bit never suppresses a new one */
+  uint32_t tag[RX_NACK_HISTORY]; /* the extended seq of a slot's request; a request one 16-bit cycle old never suppresses */
+  uint8_t used[RX_NACK_HISTORY / 8];
   uint32_t sent_total;           /* sequence numbers requested */
 } RxNack;
 
 void rx_nack_init(RxNack* n);
 
-/* Build one Generic NACK for the sequence numbers in `missing` that were not requested
- * before, and remember them: each sequence number is requested once. Returns the packet
- * length, or 0 when there is nothing new (nothing written). `cap` of 4 + 4 + 4 + 4*n is
- * enough; a small buffer carries as many entries as fit. */
-size_t rx_nack_build(RxNack* n, uint32_t sender_ssrc, uint32_t media_ssrc, const uint16_t* missing,
+/* Build one Generic NACK for the extended sequence numbers in `missing` (ascending) that were
+ * not requested before, and remember them: each extended sequence number is requested once.
+ * A list longer than one packet carries is served in order across calls: what fits goes now,
+ * the rest stays unrequested for the next call. Returns the packet length, or 0 when there is
+ * nothing new (nothing written). */
+size_t rx_nack_build(RxNack* n, uint32_t sender_ssrc, uint32_t media_ssrc, const uint32_t* missing,
                      size_t count, uint8_t* out, size_t cap);
 
 /* ── PLI ──────────────────────────────────────────────────────────────────── */
@@ -37,16 +38,16 @@ typedef struct {
   uint32_t min_interval_ms;
   uint64_t last_sent_ms;
   int sent_once;
-  int wanted; /* a loss went unrepaired and no keyframe has arrived since */
+  int wanted; /* a loss went unrepaired and no complete random-access unit has arrived since */
   uint32_t sent_total;
 } RxPli;
 
 void rx_pli_init(RxPli* p, uint32_t min_interval_ms);
 
-/* A gap that cannot be repaired (the reorder buffer declared it lost). */
+/* Data was lost for good: a gap the reorder buffer declared lost, or an access unit dropped. */
 void rx_pli_on_unrepaired_gap(RxPli* p);
 
-/* A keyframe reached the decoder: the picture restarted, the request is moot. */
+/* A complete random-access unit was delivered: the picture restarted, the request is moot. */
 void rx_pli_on_keyframe(RxPli* p);
 
 /* 1 when a PLI should go now (wanted and not sent within the interval); marks it sent. */
@@ -67,9 +68,11 @@ typedef struct {
   uint32_t expected_prior;
   uint32_t received_prior;
   uint32_t jitter; /* RFC 3550 A.8, in RTP clock units, scaled by 16 */
-  int have_transit;
-  int64_t last_transit;
-  uint32_t last_sr_mid; /* middle 32 bits of the latest Sender Report's NTP time; 0 = none */
+  int have_prev;
+  uint32_t prev_arrival; /* arrival in RTP clock ticks, modulo 2^32 */
+  uint32_t prev_ts;
+  int have_sr;
+  uint32_t last_sr_mid; /* middle 32 bits of the latest Sender Report's NTP time; valid while have_sr */
   uint64_t last_sr_ms;
   uint64_t last_rr_ms;
   int sent_rr;

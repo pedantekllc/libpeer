@@ -114,8 +114,16 @@ typedef void (*RtpOnAudioPacket)(uint8_t* payload, size_t bytes, uint32_t rtp_ts
                                  void* user_data);
 
 /* A whole received video access unit: Annex-B bytes (4-byte start code before every NAL), the
- * RTP timestamp, and whether it holds an IDR/IRAP picture. `annexb` is valid for the call. */
-typedef void (*RtpOnVideoAu)(const uint8_t* annexb, size_t len, uint32_t rtp_ts, int is_key, void* user_data);
+ * RTP timestamp, whether it holds an IDR/IRAP picture, and whether an access unit was dropped
+ * or a loss declared since the previous delivery (`discontinuity`). `annexb` is valid for the
+ * call. */
+typedef void (*RtpOnVideoAu)(const uint8_t* annexb, size_t len, uint32_t rtp_ts, int is_key, int discontinuity,
+                             void* user_data);
+
+/* The payload of a received packet: past the CSRC list and the header-extension block and short
+ * of RTP padding. 0 for a packet whose header claims more than it carries; else 1 with the
+ * payload at [*off, *off + *len). */
+int rtp_payload_span(const uint8_t* buf, size_t size, size_t* off, size_t* len);
 
 struct RtpDecoder {
   RtpPayloadType type;
@@ -141,6 +149,13 @@ struct RtpDecoder {
   uint32_t au_ts;
   int au_have;
   int au_key;
+  int au_damaged;       /* the access unit in flight lost data; dropped at its marker */
+  int au_poison;        /* a loss was declared: the next access unit to its marker is dropped */
+  int have_seq;
+  uint16_t last_seq;
+  int pending_disc;     /* an access unit was dropped or a loss declared since the last delivery */
+  uint32_t dropped_aus; /* access units dropped as damaged */
+  uint32_t h265_dropped_seen;
 };
 
 struct RtpEncoder {
@@ -268,9 +283,16 @@ int rtp_decoder_decode(RtpDecoder* rtp_decoder, const uint8_t* data, size_t size
  * Call right after rtp_decoder_init. 0 on success. */
 int rtp_decoder_set_au_sink(RtpDecoder* rtp_decoder, RtpOnVideoAu cb, void* user_data);
 
-/* Drop the access unit in flight: a sequence gap was declared lost, so what is partly
- * assembled can no longer be completed. */
-void rtp_decoder_reset(RtpDecoder* rtp_decoder);
+/* A sequence gap was declared lost: the access unit in flight, or the one the lost packets
+ * belonged to, can no longer be completed. It is dropped whole at its marker, and the next
+ * delivery carries `discontinuity`. */
+void rtp_decoder_discontinuity(RtpDecoder* rtp_decoder);
+
+/* Access units dropped as damaged since init. */
+uint32_t rtp_decoder_dropped_aus(const RtpDecoder* rtp_decoder);
+
+/* 1 when init allocated everything the codec's depacketizer needs; 0 after an allocation failure. */
+int rtp_decoder_ok(const RtpDecoder* rtp_decoder);
 
 uint32_t rtp_get_ssrc(uint8_t* packet);
 

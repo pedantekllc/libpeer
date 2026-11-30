@@ -8,9 +8,9 @@
  *
  * A pure function over packets: no sockets, threads, clock or logging. Packets are
  * fed in sequence order (the reorder buffer's job); a sequence gap inside an access
- * unit, a timestamp change before the marker, or a malformed payload discards that
- * access unit whole, so a truncated picture is never emitted. The next access unit
- * starts clean.
+ * unit, a timestamp change before the marker, a declared loss or a malformed payload
+ * discards that access unit whole, so a truncated picture is never emitted. The access
+ * unit after a dropped one starts clean.
  */
 
 #include <stddef.h>
@@ -33,6 +33,7 @@ typedef struct {
   int have_seq;  /* last_seq is meaningful */
   int fu_open;   /* a fragmented NAL is mid-flight */
   int broken;    /* the current access unit lost data; it is dropped at its end */
+  int damaged;   /* a loss was declared: the next access unit to its marker is dropped */
   int key;
   uint32_t dropped_aus; /* access units discarded as incomplete or malformed */
 } RxH265;
@@ -41,8 +42,9 @@ typedef struct {
 int rx_h265_init(RxH265* d, size_t cap);
 void rx_h265_deinit(RxH265* d);
 
-/* Forget the access unit in flight (after a declared loss). */
-void rx_h265_reset(RxH265* d);
+/* Packets were declared lost: the access unit in flight, or the one the lost packets belonged
+ * to, is dropped whole at its marker. */
+void rx_h265_discontinuity(RxH265* d);
 
 /* Feed one RTP packet (header included). Returns 1 and fills *out when this packet
  * completes an access unit, 0 when more packets are needed or the access unit was

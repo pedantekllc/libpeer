@@ -17,18 +17,18 @@ static void put32(uint8_t* p, uint32_t v) {
 
 void rx_nack_init(RxNack* n) { memset(n, 0, sizeof(*n)); }
 
-static int nack_seen(const RxNack* n, uint16_t seq) {
-  unsigned i = seq % RX_NACK_HISTORY;
-  return ((n->requested[i / 8] >> (i % 8)) & 1) && n->tag[i] == seq;
+static int nack_seen(const RxNack* n, uint32_t ext) {
+  unsigned i = ext % RX_NACK_HISTORY;
+  return ((n->used[i / 8] >> (i % 8)) & 1) && n->tag[i] == ext;
 }
 
-static void nack_mark(RxNack* n, uint16_t seq) {
-  unsigned i = seq % RX_NACK_HISTORY;
-  n->requested[i / 8] |= (uint8_t)(1u << (i % 8));
-  n->tag[i] = seq;
+static void nack_mark(RxNack* n, uint32_t ext) {
+  unsigned i = ext % RX_NACK_HISTORY;
+  n->used[i / 8] |= (uint8_t)(1u << (i % 8));
+  n->tag[i] = ext;
 }
 
-size_t rx_nack_build(RxNack* n, uint32_t sender_ssrc, uint32_t media_ssrc, const uint16_t* missing,
+size_t rx_nack_build(RxNack* n, uint32_t sender_ssrc, uint32_t media_ssrc, const uint32_t* missing,
                      size_t count, uint8_t* out, size_t cap) {
   if (cap < 16) return 0;
   size_t fci = 0;
@@ -39,21 +39,22 @@ size_t rx_nack_build(RxNack* n, uint32_t sender_ssrc, uint32_t media_ssrc, const
       i++;
       continue;
     }
-    uint16_t pid = missing[i];
+    uint32_t pid = missing[i];
     uint16_t blp = 0;
     nack_mark(n, pid);
     n->sent_total++;
     i++;
     /* Fold later sequence numbers within pid+1..pid+16 into the bitmask. */
     for (size_t j = i; j < count; j++) {
-      uint16_t d = (uint16_t)(missing[j] - pid);
-      if (d >= 1 && d <= 16 && !nack_seen(n, missing[j])) {
+      uint32_t d = missing[j] - pid;
+      if (d > 16) break; /* ascending: nothing further fits */
+      if (d >= 1 && !nack_seen(n, missing[j])) {
         blp |= (uint16_t)(1u << (d - 1));
         nack_mark(n, missing[j]);
         n->sent_total++;
       }
     }
-    put16(out + 12 + 4 * fci, pid);
+    put16(out + 12 + 4 * fci, (uint16_t)pid);
     put16(out + 14 + 4 * fci, blp);
     fci++;
   }
@@ -116,22 +117,22 @@ void rx_stats_on_packet(RxStats* s, uint16_t seq, uint32_t rtp_ts, uint64_t arri
   }
   s->received++;
 
-  /* Interarrival jitter, RFC 3550 A.8. */
-  int64_t arrival = (int64_t)(arrival_ms * s->clock_hz / 1000);
-  int64_t transit = arrival - (int64_t)rtp_ts;
-  if (s->have_transit) {
-    int64_t d = transit - s->last_transit;
-    if (d < 0) d = -d;
-    int64_t j = (int64_t)s->jitter;
-    j += d - ((j + 8) >> 4);
-    s->jitter = (uint32_t)(j < 0 ? 0 : j);
+  /* Interarrival jitter, RFC 3550 A.8: the transit difference of consecutive packets, taken
+   * modulo 2^32 so an RTP timestamp wrap is a small step, not a huge one. */
+  uint32_t arrival = (uint32_t)(arrival_ms * s->clock_hz / 1000);
+  if (s->have_prev) {
+    int32_t d = (int32_t)((arrival - s->prev_arrival) - (rtp_ts - s->prev_ts));
+    uint32_t ad = d < 0 ? (uint32_t)(-(int64_t)d) : (uint32_t)d;
+    s->jitter = s->jitter + ad - ((s->jitter + 8) >> 4);
   }
-  s->last_transit = transit;
-  s->have_transit = 1;
+  s->prev_arrival = arrival;
+  s->prev_ts = rtp_ts;
+  s->have_prev = 1;
 }
 
 void rx_stats_on_sender_report(RxStats* s, uint32_t ntp_hi, uint32_t ntp_lo, uint64_t now_ms) {
   s->last_sr_mid = (ntp_hi << 16) | (ntp_lo >> 16);
+  s->have_sr = 1;
   s->last_sr_ms = now_ms;
 }
 
@@ -158,7 +159,7 @@ size_t rx_rr_build(RxStats* s, uint32_t sender_ssrc, uint32_t media_ssrc, uint64
   if (lost < -0x800000) lost = -0x800000;
 
   uint32_t dlsr = 0;
-  if (s->last_sr_mid) dlsr = (uint32_t)(((now_ms - s->last_sr_ms) * 65536) / 1000);
+  if (s->have_sr) dlsr = (uint32_t)(((now_ms - s->last_sr_ms) * 65536) / 1000);
 
   out[0] = 0x80 | 1; /* V=2 P=0 RC=1 */
   out[1] = 201;      /* RR */

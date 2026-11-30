@@ -3,10 +3,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "rtp.h"
+
 #define NAL_HDR 2
 #define NAL_AP 48
 #define NAL_FU 49
-#define RTP_FIXED 12
 
 static const uint8_t k_start_code[4] = {0, 0, 0, 1};
 
@@ -32,29 +33,13 @@ static void drop_au(RxH265* d) {
   d->key = 0;
 }
 
-void rx_h265_reset(RxH265* d) {
-  drop_au(d);
+void rx_h265_discontinuity(RxH265* d) {
   d->have_seq = 0;
-}
-
-/* Payload span past CSRCs, a header extension and padding. */
-static int payload_span(const uint8_t* b, size_t size, size_t* off, size_t* len) {
-  if (size < RTP_FIXED || (b[0] >> 6) != 2) return 0;
-  size_t o = RTP_FIXED + 4u * (b[0] & 0x0F);
-  if (b[0] & 0x10) {
-    if (size < o + 4) return 0;
-    o += 4 + 4u * (((size_t)b[o + 2] << 8) | b[o + 3]);
+  d->damaged = 1;
+  if (d->have_au) {
+    d->broken = 1;
+    d->fu_open = 0;
   }
-  size_t end = size;
-  if (b[0] & 0x20) {
-    size_t pad = b[size - 1];
-    if (pad == 0 || pad > end) return 0;
-    end -= pad;
-  }
-  if (o > end) return 0;
-  *off = o;
-  *len = end - o;
-  return 1;
 }
 
 static int append(RxH265* d, const uint8_t* p, size_t n) {
@@ -79,7 +64,7 @@ static int add_nal(RxH265* d, const uint8_t* nal, size_t n) {
 
 int rx_h265_push(RxH265* d, const uint8_t* rtp, size_t size, RxH265Au* out) {
   size_t off, plen;
-  if (!payload_span(rtp, size, &off, &plen)) return -1;
+  if (!rtp_payload_span(rtp, size, &off, &plen)) return -1;
 
   uint16_t seq = (uint16_t)(((uint16_t)rtp[2] << 8) | rtp[3]);
   uint32_t ts = ((uint32_t)rtp[4] << 24) | ((uint32_t)rtp[5] << 16) | ((uint32_t)rtp[6] << 8) | rtp[7];
@@ -97,7 +82,7 @@ int rx_h265_push(RxH265* d, const uint8_t* rtp, size_t size, RxH265Au* out) {
     d->ts = ts;
     d->len = 0;
     d->fu_open = 0;
-    d->broken = 0;
+    d->broken = d->damaged;
     d->key = 0;
   }
   if (gap) {
@@ -148,6 +133,7 @@ int rx_h265_push(RxH265* d, const uint8_t* rtp, size_t size, RxH265Au* out) {
   }
 
   if (!marker) return 0;
+  d->damaged = 0;
   if (d->broken || d->fu_open || d->len == 0) {
     drop_au(d);
     return 0;

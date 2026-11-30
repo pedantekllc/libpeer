@@ -113,6 +113,13 @@ struct Agent {
    * IFNAMSIZ. */
   char bind_iface[16];
 
+  /* The paths this agent may use (PeerPathPolicy.path_policy, copied before gathering), and
+   * the addresses of the remote relay candidates a restricted policy dropped: a connectivity
+   * check from one of them is refused, not learned as peer-reflexive. */
+  PeerPathPolicy path_policy;
+  Address excluded_relays[AGENT_MAX_CANDIDATES];
+  int excluded_relays_num;
+
   /* Optional fixed port to bind the media UDP socket to (0 = ephemeral).
    * Copied from PeerConfiguration.media_port before agent_create. */
   uint16_t media_port;
@@ -223,6 +230,10 @@ int agent_mdns_pending(const Agent* agent);
 
 /* Record the remote's end-of-candidates signal (trickle form). */
 void agent_set_remote_end_of_candidates(Agent* agent);
+
+/* 1 when the path policy lets this remote candidate into the table; a dropped relay candidate's
+ * address is remembered so checks from it are refused. */
+int agent_remote_candidate_permitted(Agent* agent, const IceCandidate* c);
 
 /* The host candidates (and nothing that touches the network). */
 void agent_gather_host_candidates(Agent* agent);

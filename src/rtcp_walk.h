@@ -32,6 +32,9 @@ typedef struct {
    * packet, header included, at least 12 bytes and fully inside the compound. */
   void (*nack)(void* ctx, const uint8_t* pkt, size_t len);
   void (*twcc)(void* ctx, const uint8_t* pkt, size_t len);
+  /* SR: the sender's SSRC and the NTP timestamp of its sender info, once the packet is
+   * known to hold the full 28 bytes. */
+  void (*sender_report)(void* ctx, uint32_t sender_ssrc, uint32_t ntp_hi, uint32_t ntp_lo);
   /* PSFB fmt 1 (PLI) or fmt 4 (FIR). */
   void (*keyframe_request)(void* ctx);
 } rtcp_walk_ops;
