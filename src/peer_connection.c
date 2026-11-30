@@ -29,11 +29,16 @@
 #include "twcc_send.h"
 #include "utils.h"
 
-#define STATE_CHANGED(pc, curr_state)                                 \
-  if (pc->oniceconnectionstatechange && pc->state != curr_state) {    \
-    pc->oniceconnectionstatechange(curr_state, pc->config.user_data); \
-    pc->state = curr_state;                                           \
-  }
+/* The state changes whether or not anyone listens: a receiver (the wall display's
+ * viewer) registers no callback and reads the state by polling. */
+#define STATE_CHANGED(pc, curr_state)                                     \
+  do {                                                                    \
+    if ((pc)->state != (curr_state)) {                                    \
+      if ((pc)->oniceconnectionstatechange)                               \
+        (pc)->oniceconnectionstatechange((curr_state), (pc)->config.user_data); \
+      (pc)->state = (curr_state);                                         \
+    }                                                                     \
+  } while (0)
 
 /* RTCP SR interval: 1 second (ms).  Shorter than the RFC 5 s default so
  * Chrome's RTP↔NTP estimator converges fast and captureTime is populated
