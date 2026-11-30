@@ -1498,6 +1498,10 @@ typedef struct RxPath {
   RxTwcc twcc;
   int has_twcc;          /* the offer carries the transport-wide sequence extension and its feedback request */
   uint8_t twcc_id;
+  int has_pd_ext;        /* the offer carries the playout-delay extension */
+  uint8_t pd_id;
+  int has_pd_min;        /* a media packet has carried it */
+  uint32_t pd_min_ms;    /* its latest minimum */
   uint64_t last_twcc_ms;
   uint32_t dropped_seen; /* decoder's dropped access units already turned into a PLI */
   char* offer;           /* the remote offer; NULL until one is set */
@@ -1626,6 +1630,13 @@ static void rx_on_rtp(PeerConnection* pc, uint8_t* buf, int len, uint32_t ssrc, 
   uint16_t seq = (uint16_t)((buf[2] << 8) | buf[3]);
   uint32_t ts = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) | ((uint32_t)buf[6] << 8) | buf[7];
   if (media) rx_stats_on_packet(&rx->stats, seq, ts, now_ms);
+  if (media && rx->has_pd_ext) {
+    size_t poff, plen;
+    if (twcc_ext_find(buf, (size_t)len, rx->pd_id, &poff, &plen) && plen >= 3) {
+      rx->pd_min_ms = rtp_playout_delay_min_ms(buf + poff);
+      rx->has_pd_min = 1;
+    }
+  }
   if (rx_reorder_push(&rx->reorder, seq, buf, (size_t)len, now_ms) == RX_REORDER_RESYNC) rx_declare_loss(pc);
   rx_drain(pc, now_ms);
 }
@@ -1687,6 +1698,13 @@ static void rx_negotiate(PeerConnection* pc, const char* sdp) {
   rx->rtx_ssrc = o.rtx_ssrc;
   rx->has_twcc = rx->has_media_pt && sdp_find_extmap_id(sdp, TWCC_EXTMAP_URI, &rx->twcc_id) &&
                  strstr(sdp, " transport-cc") != NULL;
+  rx->has_pd_ext = rx->has_media_pt && sdp_find_extmap_id(sdp, RTP_PLAYOUT_DELAY_URI, &rx->pd_id);
+}
+
+int peer_connection_rx_playout_delay_min(PeerConnection* pc, uint32_t* min_ms) {
+  if (!pc || !pc->rx || !pc->rx->has_pd_min) return 0;
+  *min_ms = pc->rx->pd_min_ms;
+  return 1;
 }
 
 static void rx_path_destroy(PeerConnection* pc) {
