@@ -90,7 +90,7 @@ struct PeerConnection {
   void (*on_transport_feedback)(const twcc_arrival* arrivals, size_t count, void* user_data);
 
   uint8_t temp_buf[CONFIG_MTU];
-  uint8_t agent_buf[CONFIG_MTU];
+  uint8_t agent_buf[CONFIG_MTU + SRTP_MAX_TRAILER_LEN + 4]; /* a full-size packet plus its SRTP tag */
   int agent_ret;
   int b_local_description_created;
 
