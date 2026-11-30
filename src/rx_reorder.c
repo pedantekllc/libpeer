@@ -30,6 +30,7 @@ RxReorderPush rx_reorder_push(RxReorder* r, uint16_t seq, const uint8_t* pkt, si
   if (!r->started) {
     r->started = 1;
     r->next_seq = seq;
+    r->next_ext = seq; /* the low 16 bits of an extended number are the wire sequence number */
   }
   uint16_t dist = (uint16_t)(seq - r->next_seq);
   if (dist >= 0x8000) return RX_REORDER_LATE;
