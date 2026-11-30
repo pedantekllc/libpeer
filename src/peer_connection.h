@@ -194,11 +194,11 @@ typedef void (*peer_tx_tap_fn)(void* ctx, const uint8_t* pkt, size_t len);
 void peer_connection_test_open_media(PeerConnection* pc, peer_tx_tap_fn tap, void* ctx);
 /* Test-only, receive path (a connection created with onvideoau): installs SRTP sessions with the
  * given 30-byte master key||salt for inbound and outbound, marks the connection completed, and
- * hands every protected RTCP packet the receiver sends to `tap` instead of the network. 0 on
- * success. */
+ * hands every protected RTCP packet the receiver sends to `tap` instead of the network.
+ * `outbound_cannot_protect` makes the outbound session fail every protect. 0 on success. */
 typedef void (*peer_rtcp_tap_fn)(void* ctx, const uint8_t* srtcp, size_t len);
 int peer_connection_test_open_receive(PeerConnection* pc, const uint8_t in_key[30], const uint8_t out_key[30],
-                                      peer_rtcp_tap_fn tap, void* ctx);
+                                      int outbound_cannot_protect, peer_rtcp_tap_fn tap, void* ctx);
 /* Test-only: one packet as it arrives from the wire (SRTP or SRTCP), through the loop's media
  * dispatch, with the clock at `now_ms`; then the receive path's timers run. */
 void peer_connection_test_receive(PeerConnection* pc, const uint8_t* wire, size_t len, uint64_t now_ms);

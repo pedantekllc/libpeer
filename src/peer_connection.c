@@ -1480,6 +1480,7 @@ uint32_t peer_connection_pair_generation(PeerConnection* pc) {
 #define RX_NACK_MIN_AGE_MS 20
 #define RX_PLI_MIN_INTERVAL_MS 500
 #define RX_RR_INTERVAL_MS 1000
+#define RX_TWCC_INTERVAL_MS 50
 #define RX_LOCAL_SSRC 0x50454431u
 #define RX_RTCP_MAX 128
 
@@ -1488,6 +1489,10 @@ typedef struct RxPath {
   RxNack nack;
   RxPli pli;
   RxStats stats;
+  RxTwcc twcc;
+  int has_twcc;          /* the offer carries the transport-wide sequence extension and its feedback request */
+  uint8_t twcc_id;
+  uint64_t last_twcc_ms;
   uint32_t dropped_seen; /* decoder's dropped access units already turned into a PLI */
   char* offer;           /* the remote offer; NULL until one is set */
   int has_media_pt;      /* the offered payload type of the configured codec */
@@ -1530,8 +1535,11 @@ static int rx_send_rtcp(PeerConnection* pc, const uint8_t* pkt, size_t len) {
   return rc;
 }
 
+static void rx_note_drops(PeerConnection* pc);
+
 static void rx_on_au(const uint8_t* annexb, size_t len, uint32_t ts, int is_key, int discontinuity, void* user) {
   PeerConnection* pc = (PeerConnection*)user;
+  rx_note_drops(pc); /* what was dropped before this unit is accounted first: a complete keyframe then ends the request */
   if (is_key) rx_pli_on_keyframe(&pc->rx->pli);
   pc->config.onvideoau(pc->config.video_codec, annexb, len, ts, is_key, discontinuity, pc->config.user_data);
 }
@@ -1587,6 +1595,11 @@ static void rx_on_rtp(PeerConnection* pc, uint8_t* buf, int len, uint32_t ssrc, 
   if (len < 12 || !rx->has_media_pt) return;
   int pt = buf[1] & 0x7F;
   const int media = ssrc == pc->remote_vssrc;
+  if (rx->has_twcc && (media || (rx->has_rtx_ssrc && ssrc == rx->rtx_ssrc))) {
+    size_t eoff, elen;
+    if (twcc_ext_find(buf, (size_t)len, rx->twcc_id, &eoff, &elen) && elen >= 2)
+      rx_twcc_on_packet(&rx->twcc, (uint16_t)((buf[eoff] << 8) | buf[eoff + 1]), (int64_t)now_ms * 1000);
+  }
   if (media) {
     if (pt != rx->media_pt) return;
   } else if (rx->has_rtx && rx->has_rtx_ssrc && ssrc == rx->rtx_ssrc && pt == rx->rtx_pt) {
@@ -1632,6 +1645,14 @@ static void rx_tick(PeerConnection* pc, uint64_t now_ms) {
     size_t n = rx_pli_build(RX_LOCAL_SSRC, pc->remote_vssrc, pkt, sizeof(pkt));
     rx_send_rtcp(pc, pkt, n);
   }
+  if (rx->has_twcc && rx_twcc_pending(&rx->twcc) && now_ms - rx->last_twcc_ms >= RX_TWCC_INTERVAL_MS) {
+    uint8_t fb[RX_RTCP_MAX];
+    size_t n = rx_twcc_build(&rx->twcc, RX_LOCAL_SSRC, pc->remote_vssrc, fb, sizeof(fb));
+    if (n) {
+      rx->last_twcc_ms = now_ms;
+      rx_send_rtcp(pc, fb, n);
+    }
+  }
   if (rx_rr_due(&rx->stats, now_ms, RX_RR_INTERVAL_MS)) {
     size_t n = rx_rr_build(&rx->stats, RX_LOCAL_SSRC, pc->remote_vssrc, now_ms, pkt, sizeof(pkt));
     if (n) rx_send_rtcp(pc, pkt, n);
@@ -1648,6 +1669,8 @@ static void rx_negotiate(PeerConnection* pc, const char* sdp) {
   rx->has_rtx = rx->has_media_pt && sdp_offer_rtx_pt(&o, rx->media_pt, &rx->rtx_pt);
   rx->has_rtx_ssrc = o.has_rtx_ssrc;
   rx->rtx_ssrc = o.rtx_ssrc;
+  rx->has_twcc = rx->has_media_pt && sdp_find_extmap_id(sdp, TWCC_EXTMAP_URI, &rx->twcc_id) &&
+                 strstr(sdp, " transport-cc") != NULL;
 }
 
 static void rx_path_destroy(PeerConnection* pc) {
@@ -1662,7 +1685,7 @@ static void rx_path_destroy(PeerConnection* pc) {
  * sends handed to `tap`; and one wire packet (SRTP or SRTCP) fed through the loop's media
  * dispatch. */
 int peer_connection_test_open_receive(PeerConnection* pc, const uint8_t in_key[30], const uint8_t out_key[30],
-                                      peer_rtcp_tap_fn tap, void* ctx) {
+                                      int outbound_cannot_protect, peer_rtcp_tap_fn tap, void* ctx) {
   if (!pc || !pc->rx) return -1;
   DtlsSrtp* d = &pc->dtls_srtp;
   memset(&d->remote_policy, 0, sizeof(d->remote_policy));
@@ -1677,6 +1700,10 @@ int peer_connection_test_open_receive(PeerConnection* pc, const uint8_t in_key[3
   srtp_crypto_policy_set_rtcp_default(&d->local_policy.rtcp);
   memcpy(d->local_policy_key, out_key, sizeof(d->local_policy_key));
   d->local_policy.ssrc.type = ssrc_any_outbound;
+  if (outbound_cannot_protect) { /* a session with a stream for another SSRC: protecting ours fails */
+    d->local_policy.ssrc.type = ssrc_specific;
+    d->local_policy.ssrc.value = RX_LOCAL_SSRC + 1;
+  }
   d->local_policy.key = d->local_policy_key;
   if (srtp_create(&d->srtp_out, &d->local_policy) != srtp_err_status_ok) return -1;
   d->state = DTLS_SRTP_STATE_CONNECTED;
@@ -1755,7 +1782,7 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
                      pc->config.onvideotrack, pc->config.user_data);
     if (pc->config.onvideoau) {
       pc->rx = (RxPath*)calloc(1, sizeof(RxPath));
-      if (!pc->rx || pc->config.rx_reorder_bound_ms == 0 || !rtp_decoder_ok(&pc->vrtp_decoder)) {
+      if (!pc->rx || pc->config.rx_reorder_bound_ms == 0) {
         peer_connection_destroy(pc);
         return NULL;
       }
@@ -1763,7 +1790,8 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
       rx_nack_init(&pc->rx->nack);
       rx_pli_init(&pc->rx->pli, RX_PLI_MIN_INTERVAL_MS);
       rx_stats_init(&pc->rx->stats, 90000);
-      if (rtp_decoder_set_au_sink(&pc->vrtp_decoder, rx_on_au, pc) != 0) {
+      rx_twcc_init(&pc->rx->twcc);
+      if (rtp_decoder_set_au_sink(&pc->vrtp_decoder, rx_on_au, pc) != 0 || !rtp_decoder_ok(&pc->vrtp_decoder)) {
         peer_connection_destroy(pc);
         return NULL;
       }
@@ -2071,7 +2099,6 @@ void peer_connection_test_rx_tick(PeerConnection* pc, uint64_t now_ms) {
 }
 
 int peer_connection_loop(PeerConnection* pc) {
-  uint32_t ssrc = 0;
   memset(pc->agent_buf, 0, sizeof(pc->agent_buf));
   pc->agent_ret = -1;
 
@@ -2534,10 +2561,12 @@ static const char* peer_connection_create_sdp(PeerConnection* pc, SdpType sdp_ty
 
   memset(pc->sdp, 0, sizeof(pc->sdp));
   // TODO: check if we have video or audio codecs
+  /* A receiver's answer writes its own bundle group from the offer's mids. */
+  const int rx_answer = sdp_type == SDP_TYPE_ANSWER && pc->rx;
   sdp_create(pc->sdp,
-             pc->config.video_codec != CODEC_NONE,
-             pc->config.audio_codec != CODEC_NONE,
-             pc->config.datachannel);
+             !rx_answer && pc->config.video_codec != CODEC_NONE,
+             !rx_answer && pc->config.audio_codec != CODEC_NONE,
+             !rx_answer && pc->config.datachannel);
 
   agent_create_ice_credential(&pc->agent);
   sdp_append(pc->sdp, "a=ice-ufrag:%s", pc->agent.local_ufrag);
@@ -2768,7 +2797,7 @@ int peer_connection_add_ice_candidate(PeerConnection* pc, char* candidate) {
   }
   if (parsed == 1) {
     /* .local candidate: resolve asynchronously; promoted + paired on resolve. */
-    agent_queue_mdns_candidate(agent, slot, mdns_hostname);
+    if (agent_remote_candidate_permitted(agent, slot)) agent_queue_mdns_candidate(agent, slot, mdns_hostname);
     return 0;
   }
 

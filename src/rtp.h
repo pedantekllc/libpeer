@@ -120,6 +120,13 @@ typedef void (*RtpOnAudioPacket)(uint8_t* payload, size_t bytes, uint32_t rtp_ts
 typedef void (*RtpOnVideoAu)(const uint8_t* annexb, size_t len, uint32_t rtp_ts, int is_key, int discontinuity,
                              void* user_data);
 
+/* The one completeness rule of a received access unit, shared by the H.264 and H.265
+ * depacketizers: at its marker it is delivered only if no data was lost and no fragmented NAL is
+ * still open, and it holds at least one NAL. */
+static inline int rtp_au_complete(int damaged, int fragment_open, size_t len) {
+  return !damaged && !fragment_open && len > 0;
+}
+
 /* The payload of a received packet: past the CSRC list and the header-extension block and short
  * of RTP padding. 0 for a packet whose header claims more than it carries; else 1 with the
  * payload at [*off, *off + *len). */
@@ -150,6 +157,7 @@ struct RtpDecoder {
   int au_have;
   int au_key;
   int au_damaged;       /* the access unit in flight lost data; dropped at its marker */
+  int fu_open;          /* H.264: a fragmented NAL is mid-flight */
   int au_poison;        /* a loss was declared: the next access unit to its marker is dropped */
   int have_seq;
   uint16_t last_seq;

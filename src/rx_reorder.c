@@ -76,13 +76,18 @@ int rx_reorder_pop(RxReorder* r, uint64_t now_ms, RxReorderPacket* out) {
     release(r, s, 0, out);
     return 1;
   }
-  /* The head of the held set: the nearest packet past the gap. It has waited since its own
-   * arrival, so a gap behind it never restarts its clock. */
+  /* The oldest waiting packet's deadline drives release: once any held packet has waited the
+   * bound, the gap in front of the nearest held packet is declared lost and that packet leaves;
+   * the next call advances again while the oldest is still expired. A gap behind a packet never
+   * restarts its clock. */
+  uint64_t oldest = UINT64_MAX;
+  for (int i = 0; i < RX_REORDER_SLOTS; i++)
+    if (r->slot[i].data && r->slot[i].arrival_ms < oldest) oldest = r->slot[i].arrival_ms;
+  if (now_ms - oldest < r->bound_ms) return 0;
   for (uint16_t d = 1; d < RX_REORDER_SLOTS; d++) {
     uint16_t seq = (uint16_t)(r->next_seq + d);
     RxReorderSlot* n = slot_for(r, seq);
     if (!(n->data && n->seq == seq)) continue;
-    if (now_ms - n->arrival_ms < r->bound_ms) return 0;
     r->lost_total += d;
     release(r, n, d, out);
     return 1;

@@ -134,7 +134,7 @@ int rx_h265_push(RxH265* d, const uint8_t* rtp, size_t size, RxH265Au* out) {
 
   if (!marker) return 0;
   d->damaged = 0;
-  if (d->broken || d->fu_open || d->len == 0) {
+  if (!rtp_au_complete(d->broken, d->fu_open, d->len)) {
     drop_au(d);
     return 0;
   }

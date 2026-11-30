@@ -90,4 +90,32 @@ int rx_rr_due(const RxStats* s, uint64_t now_ms, uint32_t interval_ms);
 size_t rx_rr_build(RxStats* s, uint32_t sender_ssrc, uint32_t media_ssrc, uint64_t now_ms, uint8_t* out,
                    size_t cap);
 
+/* ── Transport-wide feedback ──────────────────────────────────────────────── */
+
+#define RX_TWCC_WINDOW 1024 /* transport sequence numbers remembered between two reports */
+
+/* Arrival times of the packets carrying a transport-wide sequence number, reported to the
+ * sender as RTPFB FMT 15 (draft-holmer-rmcat-transport-wide-cc-extensions-01). Each sequence
+ * number is reported once, as received or lost; one that arrives after its report is lost. */
+typedef struct {
+  int started;
+  uint16_t next_report; /* the first sequence number the next report describes */
+  uint16_t highest;     /* the highest sequence number received */
+  uint16_t tag[RX_TWCC_WINDOW];
+  uint8_t have[RX_TWCC_WINDOW / 8];
+  int64_t arrival_us[RX_TWCC_WINDOW];
+  uint8_t fb_count;
+  uint32_t reported_total;
+} RxTwcc;
+
+void rx_twcc_init(RxTwcc* t);
+void rx_twcc_on_packet(RxTwcc* t, uint16_t seq, int64_t arrival_us);
+
+/* 1 when packets are waiting to be reported. */
+int rx_twcc_pending(const RxTwcc* t);
+
+/* One feedback packet covering everything received since the last report. Returns its size,
+ * or 0 when nothing is pending or `cap` is too small. */
+size_t rx_twcc_build(RxTwcc* t, uint32_t sender_ssrc, uint32_t media_ssrc, uint8_t* out, size_t cap);
+
 #endif  // RX_FEEDBACK_H_
