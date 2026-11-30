@@ -44,10 +44,22 @@ static int agent_type_allowed(const Agent* agent, IceCandidateType type) {
 
 /* Keep the candidate in the table, or, when the policy drops it, remember a relay's address so
  * its traffic is refused by provenance. */
+/* 1 when `a` is the address of a relay the remote advertised and the policy dropped. */
+static int agent_is_excluded_relay(const Agent* agent, const Address* a) {
+  for (int i = 0; i < agent->excluded_relays_num; i++)
+    if (addr_equal(&agent->excluded_relays[i], a)) return 1;
+  return 0;
+}
+
 int agent_remote_candidate_permitted(Agent* agent, const IceCandidate* c) {
   if (agent_type_allowed(agent, c->type)) return 1;
-  if (c->type == ICE_CANDIDATE_TYPE_RELAY && agent->excluded_relays_num < AGENT_MAX_CANDIDATES)
+  if (c->type == ICE_CANDIDATE_TYPE_RELAY && agent->excluded_relays_num < AGENT_MAX_CANDIDATES) {
     agent->excluded_relays[agent->excluded_relays_num++] = c->addr;
+    /* The endpoint is a relay's, whatever it was first taken for: pairs already made to it die. */
+    for (int i = 0; i < agent->candidate_pairs_num; i++)
+      if (addr_equal(&agent->candidate_pairs[i].remote->addr, &c->addr))
+        agent->candidate_pairs[i].state = ICE_CANDIDATE_STATE_FAILED;
+  }
   return 0;
 }
 
@@ -56,8 +68,7 @@ int agent_remote_candidate_permitted(Agent* agent, const IceCandidate* c) {
  * only from the exact address of an allowed candidate the remote advertised. */
 static int agent_source_allowed(const Agent* agent, const Address* from) {
   if (agent->path_policy == PEER_PATH_ANY) return 1;
-  for (int i = 0; i < agent->excluded_relays_num; i++)
-    if (addr_equal(&agent->excluded_relays[i], from)) return 0;
+  if (agent_is_excluded_relay(agent, from)) return 0;
   for (int i = 0; i < agent->remote_candidates_count; i++) {
     const IceCandidate* c = &agent->remote_candidates[i];
     if (c->type != ICE_CANDIDATE_TYPE_PRFLX && agent_type_allowed(agent, c->type) && addr_equal(&c->addr, from))
@@ -68,7 +79,8 @@ static int agent_source_allowed(const Agent* agent, const Address* from) {
 
 /* A pair is usable only when both its candidates are of an allowed type. */
 static int agent_pair_permitted(const Agent* agent, const IceCandidate* local, const IceCandidate* remote) {
-  return agent_type_allowed(agent, local->type) && agent_type_allowed(agent, remote->type);
+  return agent_type_allowed(agent, local->type) && agent_type_allowed(agent, remote->type) &&
+         !agent_is_excluded_relay(agent, &remote->addr);
 }
 
 void agent_clear_candidates(Agent* agent) {
@@ -943,7 +955,7 @@ void agent_process_stun_response(Agent* agent, StunMessage* stun_msg, Address* f
         }
         for (i = 0; i < agent->candidate_pairs_num; i++) {
           IceCandidatePair* pair = &agent->candidate_pairs[i];
-          if (!addr_equal(&pair->remote->addr, from_addr)) {
+          if (!addr_equal(&pair->remote->addr, from_addr) || !agent_pair_permitted(agent, pair->local, pair->remote)) {
             continue;
           }
           matched++;

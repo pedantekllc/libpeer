@@ -794,7 +794,7 @@ static int rtp_decode_h264(RtpDecoder* rtp_decoder, uint8_t* buf, size_t size) {
         *offset = 0;
         rtp_decoder->au_damaged = 1;
       }
-    } else if (*offset > 0 && *offset + payload_size <= CONFIG_MAX_NALU_SIZE) {
+    } else if (rtp_decoder->fu_open && *offset + payload_size <= CONFIG_MAX_NALU_SIZE) {
       memcpy(nalu_buf + *offset, rtp_packet->payload + 2, payload_size);
       *offset += payload_size;
       if (fu_header->e) {
@@ -803,7 +803,7 @@ static int rtp_decode_h264(RtpDecoder* rtp_decoder, uint8_t* buf, size_t size) {
         *offset = 0;  // reset for next NALU
         rtp_decoder->fu_open = 0;
       }
-    } else if (*offset > 0) {
+    } else if (rtp_decoder->fu_open) {
       // Appending would overrun nalu_buf: this fragmented NALU is larger than
       // CONFIG_MAX_NALU_SIZE. Drop the WHOLE NALU (never emit a truncated one —
       // the decoder rejects it anyway) and resync on the next start fragment.

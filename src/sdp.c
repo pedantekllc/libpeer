@@ -428,7 +428,8 @@ static int sdp_line_names_pt(const char* line, size_t len, size_t prefix, int pt
   return sdp_num(line + prefix, len - prefix, NULL) == pt;
 }
 
-int sdp_append_recv_answer(char* sdp, const char* offer, SdpVideoCodec codec, uint32_t local_ssrc) {
+int sdp_append_recv_answer(char* sdp, const char* offer, SdpVideoCodec codec, uint32_t local_ssrc,
+                           int accept_datachannel) {
   SdpVideoOffer o;
   sdp_parse_video_offer(offer, &o);
   uint8_t media_pt, rtx_pt;
@@ -437,8 +438,8 @@ int sdp_append_recv_answer(char* sdp, const char* offer, SdpVideoCodec codec, ui
 
   /* The accepted video section's mid is the answer's bundle; every other section is answered in
    * place, in the offer's order, as rejected. */
-  char video_mid[64] = "";
-  int in_video = 0, seen_video = 0;
+  char video_mid[64] = "", app_mid[64] = "";
+  int in_video = 0, seen_video = 0, in_app = 0, seen_app = 0, app_first = 0;
   SdpLines l = {offer};
   const char* line;
   size_t len;
@@ -446,14 +447,29 @@ int sdp_append_recv_answer(char* sdp, const char* offer, SdpVideoCodec codec, ui
     if (sdp_has_prefix(line, len, "m=")) {
       in_video = sdp_has_prefix(line, len, "m=video ") && !seen_video;
       if (in_video) seen_video = 1;
+      in_app = accept_datachannel && sdp_has_prefix(line, len, "m=application ") && !seen_app;
+      if (in_app) {
+        seen_app = 1;
+        app_first = !seen_video;
+      }
     } else if (in_video && sdp_has_prefix(line, len, "a=mid:")) {
       snprintf(video_mid, sizeof(video_mid), "%.*s", (int)(len - 6), line + 6);
+    } else if (in_app && sdp_has_prefix(line, len, "a=mid:")) {
+      snprintf(app_mid, sizeof(app_mid), "%.*s", (int)(len - 6), line + 6);
     }
   }
   if (!seen_video) return -1;
-  if (video_mid[0]) sdp_append(sdp, "a=group:BUNDLE %s", video_mid);
+  /* The bundle lists the accepted sections' mids in the offer's order. */
+  {
+    const char* first = app_first ? app_mid : video_mid;
+    const char* second = app_first ? video_mid : app_mid;
+    if (first[0] && second[0])
+      sdp_append(sdp, "a=group:BUNDLE %s %s", first, second);
+    else if (first[0] || second[0])
+      sdp_append(sdp, "a=group:BUNDLE %s", first[0] ? first : second);
+  }
 
-  int in_section = 0, is_video = 0, wrote_video = 0;
+  int in_section = 0, is_video = 0, is_app = 0, wrote_video = 0, answered_app = 0;
   char rej_mid[64] = "";
   int rejecting = 0;
   seen_video = 0;
@@ -473,6 +489,7 @@ int sdp_append_recv_answer(char* sdp, const char* offer, SdpVideoCodec codec, ui
       }
       in_section = 0;
       is_video = 0;
+      is_app = 0;
       rejecting = 0;
       rej_mid[0] = '\0';
     }
@@ -489,6 +506,16 @@ int sdp_append_recv_answer(char* sdp, const char* offer, SdpVideoCodec codec, ui
         sdp_append(sdp, "c=IN IP4 0.0.0.0");
         continue;
       }
+      if (accept_datachannel && !answered_app && sdp_has_prefix(line, len, "m=application ")) {
+        answered_app = 1;
+        is_app = 1;
+        sdp_append(sdp, "m=application 9 UDP/DTLS/SCTP webrtc-datachannel");
+        sdp_append(sdp, "c=IN IP4 0.0.0.0");
+        if (app_mid[0]) sdp_append(sdp, "a=mid:%s", app_mid);
+        sdp_append(sdp, "a=sctp-port:5000");
+        sdp_append(sdp, "a=max-message-size:262144");
+        continue;
+      }
       /* m=<media> <port> <proto> <fmt>... -> port 0, first fmt only */
       char media[16], proto[48], fmt[32];
       int port;
@@ -499,7 +526,7 @@ int sdp_append_recv_answer(char* sdp, const char* offer, SdpVideoCodec codec, ui
       }
       continue;
     }
-    if (!in_section) continue;
+    if (!in_section || is_app) continue;
     if (rejecting) {
       if (sdp_has_prefix(line, len, "a=mid:")) snprintf(rej_mid, sizeof(rej_mid), "%.*s", (int)(len - 6), line + 6);
       continue;

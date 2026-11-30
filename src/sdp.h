@@ -77,8 +77,10 @@ int sdp_offer_rtx_pt(const SdpVideoOffer* offer, uint8_t apt, uint8_t* pt);
 /* Append the receiver's answer for the offer's video section (and a rejected section for each
  * other offered media): `recvonly`, the offered PT of `codec` with its feedback, fmtp and RTX
  * pair (apt kept), and every offered header extension without its direction. The sender's
- * SSRC lines are not repeated. 0 on success, -1 when the offer has no video section offering
+ * SSRC lines are not repeated. With `accept_datachannel` the offered application section is
+ * accepted in place (same mid, in the bundle) instead of rejected. 0 on success, -1 when the offer has no video section offering
  * `codec`. */
-int sdp_append_recv_answer(char* sdp, const char* offer, SdpVideoCodec codec, uint32_t local_ssrc);
+int sdp_append_recv_answer(char* sdp, const char* offer, SdpVideoCodec codec, uint32_t local_ssrc,
+                           int accept_datachannel);
 
 #endif  // SDP_H_

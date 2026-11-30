@@ -102,6 +102,7 @@ struct PeerConnection {
 
   uint32_t remote_assrc;
   uint32_t remote_vssrc;
+  int has_remote_vssrc; /* a remote description named a video media SSRC */
 
   struct RxPath* rx; /* receive path state; NULL unless config.onvideoau is set */
 
@@ -2101,9 +2102,9 @@ int peer_connection_test_open_srtcp_in(PeerConnection* pc, const uint8_t in_key[
 }
 
 int peer_connection_remote_video_ssrc(PeerConnection* pc, uint32_t* ssrc) {
-  (void)pc;
-  (void)ssrc;
-  return 0;
+  if (!pc || !pc->has_remote_vssrc) return 0;
+  *ssrc = pc->remote_vssrc;
+  return 1;
 }
 
 void peer_connection_test_receive(PeerConnection* pc, const uint8_t* wire, size_t len, uint64_t now_ms) {
@@ -2506,6 +2507,7 @@ void peer_connection_set_remote_description(PeerConnection* pc, const char* sdp,
     sdp_parse_video_offer(sdp, &video);
     if (video.has_media_ssrc) {
       pc->remote_vssrc = video.media_ssrc;
+      pc->has_remote_vssrc = 1;
       LOGD("SSRC: %" PRIu32, pc->remote_vssrc);
     }
   }
@@ -2609,7 +2611,8 @@ static const char* peer_connection_create_sdp(PeerConnection* pc, SdpType sdp_ty
   sdp_append(pc->sdp, peer_connection_dtls_role_setup_value(role));
 
   if (sdp_type == SDP_TYPE_ANSWER && pc->rx) {
-    if (sdp_append_recv_answer(pc->sdp, pc->rx->offer, rx_sdp_codec(pc->config.video_codec), RX_LOCAL_SSRC) != 0)
+    if (sdp_append_recv_answer(pc->sdp, pc->rx->offer, rx_sdp_codec(pc->config.video_codec), RX_LOCAL_SSRC,
+                               pc->config.datachannel != 0) != 0)
       return NULL;
   } else if (pc->video_dual) {
     sdp_append_h264_h265(pc->sdp, pc->config.rtx && pc->rtx_hist.slots ? 1 : 0,
@@ -2643,7 +2646,7 @@ static const char* peer_connection_create_sdp(PeerConnection* pc, SdpType sdp_ty
       break;
   }
 
-  if (pc->config.datachannel) {
+  if (pc->config.datachannel && !rx_answer) { /* a receiver answers the offered section in place */
     sdp_append_datachannel(pc->sdp);
   }
 
