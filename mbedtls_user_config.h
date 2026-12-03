@@ -19,19 +19,19 @@
 /* Thread safety for the SHARED crypto state.
  *
  * Every DtlsSrtp is configured against process-global material: one ctr_drbg
- * (mbedtls_ssl_conf_rng and the server cookie ctx) and one RSA key
+ * (mbedtls_ssl_conf_rng and the server cookie ctx) and one ECDSA key
  * (mbedtls_ssl_conf_own_cert). With MBEDTLS_THREADING_C off, the internal
- * mutexes in ctr_drbg.c and rsa.c compile out, so mbedtls_ctr_drbg_random
- * mutates its counter and AES context unguarded and mbedtls_rsa_private
- * mutates its blinding MPIs unguarded.
+ * mutexes in ctr_drbg.c compile out, so mbedtls_ctr_drbg_random mutates its
+ * counter and AES context unguarded.
  *
  * That was safe while one reactor thread drove every peer_connection_loop, and
  * so every handshake. It is not: each lane now has its own worker, and the
  * datachannel pool means one viewer opens several lanes that handshake at the
  * same instant. Sharing a DRBG across those is duplicated ClientHello randoms
- * and ECDHE keys; sharing the RSA blinding cache is MPI corruption. This build
- * is DTLS server with an RSA cert (CONFIG_DTLS_USE_ECDSA 0), so the private-key
- * operation runs on every one of them. */
+ * and ECDHE keys. This build is DTLS server with an ECDSA P-256 cert, so the
+ * private-key operation (the ServerKeyExchange signature) runs on every one
+ * of them. The ECDHE-ECDSA DTLS 1.2 suites and ECDSA are in mbedtls's default
+ * configuration; nothing here needs to enable them. */
 #define MBEDTLS_THREADING_C
 #define MBEDTLS_THREADING_PTHREAD
 
