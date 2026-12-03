@@ -1,9 +1,6 @@
 #ifndef CONFIG_H_
 #define CONFIG_H_
 
-// uncomment this if you want to handshake with a aiortc
-// #define CONFIG_DTLS_USE_ECDSA 1
-
 #define SCTP_MTU (1200)
 #define CONFIG_MTU (1300)
 
@@ -19,15 +16,16 @@
 #define CONFIG_MBEDTLS_2_X 0
 #endif
 
-#if CONFIG_MBEDTLS_2_X
-#define RSA_KEY_LENGTH 512
-#else
-#define RSA_KEY_LENGTH 1024
-#endif
+/* The DTLS certificate is a self-signed ECDSA P-256 certificate. A PEM of one
+ * is under 600 bytes; this is the buffer it is written into and parsed from. */
+#define DTLS_CERT_PEM_BUFFER_SIZE 1024
 
-#ifndef CONFIG_DTLS_USE_ECDSA
-#define CONFIG_DTLS_USE_ECDSA 0
-#endif
+/* The certificate's validity window (X.509 UTCTime, so it ends before 2050).
+ * It starts well before any device is built so a device whose clock has not
+ * synced yet still produces a certificate a strict verifier accepts, and it
+ * ends after the product's life. */
+#define DTLS_CERT_NOT_BEFORE "20200101000000"
+#define DTLS_CERT_NOT_AFTER "20491231235959"
 
 #ifndef CONFIG_USE_USRSCTP
 #define CONFIG_USE_USRSCTP 1

@@ -65,7 +65,7 @@ int dtls_srtp_init_cert(void) {
 
   LOGI("Initializing shared DTLS certificate...");
 
-  cert_buf = (unsigned char*)malloc(RSA_KEY_LENGTH * 2);
+  cert_buf = (unsigned char*)malloc(DTLS_CERT_PEM_BUFFER_SIZE);
   if (cert_buf == NULL) {
     LOGE("malloc failed");
     return -1;
@@ -80,15 +80,20 @@ int dtls_srtp_init_cert(void) {
   mbedtls_ctr_drbg_seed(&g_shared_cert.ctr_drbg, mbedtls_entropy_func,
                         &g_shared_cert.entropy, (const unsigned char*)pers, strlen(pers));
 
-#if CONFIG_DTLS_USE_ECDSA
-  mbedtls_pk_setup(&g_shared_cert.pkey, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY));
-  mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(g_shared_cert.pkey),
-                      mbedtls_ctr_drbg_random, &g_shared_cert.ctr_drbg);
-#else
-  mbedtls_pk_setup(&g_shared_cert.pkey, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA));
-  mbedtls_rsa_gen_key(mbedtls_pk_rsa(g_shared_cert.pkey), mbedtls_ctr_drbg_random,
-                      &g_shared_cert.ctr_drbg, RSA_KEY_LENGTH, 65537);
-#endif
+  /* ECDSA P-256: what every WebRTC browser accepts for a DTLS certificate. */
+  ret = mbedtls_pk_setup(&g_shared_cert.pkey, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY));
+  if (ret == 0) {
+    ret = mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(g_shared_cert.pkey),
+                              mbedtls_ctr_drbg_random, &g_shared_cert.ctr_drbg);
+  }
+  if (ret != 0) {
+    LOGE("ECDSA P-256 key generation failed -0x%.4x", (unsigned int)-ret);
+    mbedtls_pk_free(&g_shared_cert.pkey);
+    mbedtls_ctr_drbg_free(&g_shared_cert.ctr_drbg);
+    mbedtls_entropy_free(&g_shared_cert.entropy);
+    free(cert_buf);
+    return ret;
+  }
 
   mbedtls_x509write_crt_init(&crt);
   mbedtls_x509write_crt_set_subject_key(&crt, &g_shared_cert.pkey);
@@ -119,9 +124,9 @@ int dtls_srtp_init_cert(void) {
   mbedtls_x509write_crt_set_serial_raw(&crt, (unsigned char*)serial, strlen(serial));
 #endif
 
-  mbedtls_x509write_crt_set_validity(&crt, "20180101000000", "20280101000000");
+  mbedtls_x509write_crt_set_validity(&crt, DTLS_CERT_NOT_BEFORE, DTLS_CERT_NOT_AFTER);
 
-  ret = mbedtls_x509write_crt_pem(&crt, cert_buf, 2 * RSA_KEY_LENGTH,
+  ret = mbedtls_x509write_crt_pem(&crt, cert_buf, DTLS_CERT_PEM_BUFFER_SIZE,
                                    mbedtls_ctr_drbg_random, &g_shared_cert.ctr_drbg);
   if (ret < 0) {
     LOGE("mbedtls_x509write_crt_pem failed -0x%.4x", (unsigned int)-ret);
@@ -129,7 +134,7 @@ int dtls_srtp_init_cert(void) {
     return ret;
   }
 
-  mbedtls_x509_crt_parse(&g_shared_cert.cert, cert_buf, 2 * RSA_KEY_LENGTH);
+  mbedtls_x509_crt_parse(&g_shared_cert.cert, cert_buf, DTLS_CERT_PEM_BUFFER_SIZE);
   mbedtls_x509write_crt_free(&crt);
   free(cert_buf);
 
@@ -245,8 +250,6 @@ int dtls_srtp_init(DtlsSrtp* dtls_srtp, DtlsSrtpRole role, void* user_data) {
   static const mbedtls_ssl_srtp_profile default_profiles[] = {
       MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_80,
       MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_32,
-      MBEDTLS_TLS_SRTP_NULL_HMAC_SHA1_80,
-      MBEDTLS_TLS_SRTP_NULL_HMAC_SHA1_32,
       MBEDTLS_TLS_SRTP_UNSET};
 
   /* Ensure shared certificate is initialized */
@@ -706,8 +709,21 @@ int dtls_srtp_handshake(DtlsSrtp* dtls_srtp, Address* addr) {
     return -1;
   }
 
+  /* Only the encrypted AES_CM profiles are offered, so a peer that offers
+   * nothing we accept (e.g. only the NULL-cipher profiles) leaves the
+   * handshake "complete" with no SRTP profile chosen. Media must not run
+   * unprotected: that is a failed connection. */
   mbedtls_dtls_srtp_info dtls_srtp_negotiation_result;
   mbedtls_ssl_get_dtls_srtp_negotiation_result(&dtls_srtp->ssl, &dtls_srtp_negotiation_result);
+#if CONFIG_MBEDTLS_2_X
+  mbedtls_ssl_srtp_profile chosen_profile = dtls_srtp_negotiation_result.chosen_dtls_srtp_profile;
+#else
+  mbedtls_ssl_srtp_profile chosen_profile = dtls_srtp_negotiation_result.MBEDTLS_PRIVATE(chosen_dtls_srtp_profile);
+#endif
+  if (chosen_profile == MBEDTLS_TLS_SRTP_UNSET) {
+    LOGE("no SRTP protection profile agreed with the peer");
+    return -1;
+  }
 
   /* Log the negotiated DTLS cipher right after the handshake finishes (the
    * later ssl_session_reset path clears this). */
